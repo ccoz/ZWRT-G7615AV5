@@ -108,8 +108,13 @@ SUMMARY: PASS=9  FAIL=0  SKIP=0  TOTAL=9
   reset
   ```
 
-## 致谢
+## 致谢与许可证
 
 - [fxfall/ZWRT](https://github.com/fxfall/ZWRT) — ZX279133 / ZX279132 平台与 ZFP V4.0 硬件加速底座
 - [Septrum101/zteOnu](https://github.com/Septrum101/zteOnu) — 中兴光猫 `webFac` V3 开 Telnet 工具
 - [linkease/istore](https://github.com/linkease/istore) & [Heroicus/ZWRT-G100S-17N3](https://github.com/Heroicus/ZWRT-G100S-17N3) — iStoreOS 套件与 ZTE 光猫调优参考
+
+### 许可证说明（License）
+
+- **下游原创内容（MIT）**：本仓库原创的自动化备份/刷机脚本、烧录辅助工具源码、批处理入口与文档（`scripts/`、`tools/mtd_flash.c`、`*.bat`、`README.md`）采用 **[MIT License](LICENSE)** 开源。
+- **上游固件与第三方组件（跟随各自上游协议）**：Release 中发布的预编译固件镜像及第三方工具严格遵循其各自上游开源许可证——OpenWrt / ImmortalWrt / [fxfall/ZWRT](https://github.com/fxfall/ZWRT) 内核与平台层遵循 **GPL-2.0-only**，[Septrum101/zteOnu](https://github.com/Septrum101/zteOnu) 及 iStoreOS 生态各软件包均遵循其对应上游开源许可证。
