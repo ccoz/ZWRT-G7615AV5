@@ -51,8 +51,8 @@ netsh interface ip set address "以太网 2" static 192.168.1.100 255.255.255.0 
 2. 等待光猫启动完成，双击运行 **`一键刷机_G7615AV5.bat`**，按提示选择 **`[1] 高大全版`** 或 **`[2] 精简版`**。
 3. 脚本将全自动完成以下安全闭环（全程约 5~6 分钟，**期间切勿断电或拔网线**）：
    - **自动开 Telnet**：调用 V3 版 `zteOnu.exe`（移动版 `webFac` 走 **80 端口**，默认超密 `CMCCAdmin / aDm8H%MdA`）；
-   - **强制全分区备份**：备份 `mtd1`~`mtd11`（255 MiB 全部分区 + `setmac` + 原厂 U-Boot `env`）至 `backups\G7615AV5_<SN>_<MAC>_<时间戳>\`，**逐分区双向校验 SHA-256**；
-   - **阶段 1（原厂 Telnet 内）**：校验当前运行槽位不是 `kernel1`，使用静态 `mtd_flash_aarch64` 进行写入前全块坏块扫描，将 `initramfs.itb` 写入空闲 `mtd7 (kernel1 @ 0x01700000)` 并逐比特回读校验，再精准更新 `/dev/mtd1 @ 0x280000` 单个 128 KiB 环境变量块（内置 `; zxboot` 失败自动回退），重启进入 ZWRT 内存版；
+   - **强制全分区备份**：16 MiB 分块备份 `mtd1`~`mtd11`（255 MiB 全部分区 + `setmac` + 原厂 U-Boot `env`）至 `backups\G7615AV5_<SN>_<MAC>_<时间戳>\`，**逐块双向校验 SHA-256**；
+   - **阶段 1（原厂 Telnet 内）**：自动识别当前运行槽位（`rootfs1` 或 `rootfs2`），选择对应的空闲内核分区（`mtd8` 或 `mtd7`），使用静态 `mtd_flash_aarch64` 进行写入前全块坏块扫描，若遇出厂坏块自动向后顺延寻找连续无坏块区间并写入 `initramfs.itb` + 逐比特回读校验，再精准更新 `/dev/mtd1 @ 0x280000` 单个 128 KiB 环境变量块（内置双目标回落 + `; zxboot` 失败自动回退），重启进入 ZWRT 内存版；
    - **阶段 2（ZWRT 内存版 SSH 内）**：校验机型 `zte,g7615av5` 与 `mtd7=ubi`，上传所选版本 `squashfs-sysupgrade.bin` 并校验 SHA-256，执行 `ubiformat /dev/mtd7 -y && sysupgrade -n`；
    - **阶段 3（正式版自动验收）**：等待重启上线，自动核验 `/etc/board.json`、LAN DHCP、`/overlay` 空间并运行 `zwrt-ppu-selftest --quick`。
 
@@ -67,7 +67,18 @@ netsh interface ip set address "以太网 2" static 192.168.1.100 255.255.255.0 
 
 ---
 
-## 三、实机验收数据（ZTE ZXHN G7615AV5，高大全版）
+## 三、实机兼容性与验收记录
+
+### 已实机验证兼容批次（ZTE ZXHN G7615AV5，中国移动版，`vid=104`）
+
+| 出厂批次 | 原厂软件版本（主 / 备） | 出厂运行槽位 | 开 Telnet 方式 | 刷机与验收状态 | 备注 |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **2024.09** | `V3.0.6P3N3` / `V3.0.6P2N8` | `rootfs1` (`mtdblock12`) | `zteOnu` V3（80 端口，免改 MAC 可开） | ✅ **完全兼容**<br>高大全版 `9/9 PASS` | 实测 `mtd8` 含 `0xfc0000` 出厂坏块，脚本自动避让至 `0xfe0000` 并以双目标 `bootcmd` 一次刷通；首启 DHCP / iStore 正常 |
+| **2025.03** | `V3.0.6P3N4` / `V3.0.6P3N4` | `rootfs2` (`mtdblock13`) | `zteOnu` V3（80 端口） | ✅ **完全兼容**<br>高大全版 `9/9 PASS` | 直接写入空闲 `mtd7` 一次刷通；首启 DHCP / iStore 正常，2.5G 口（`lan1`）5/5 热插拔秒连 |
+
+*(欢迎其他出厂批次或地区版本用户测试后提交 Issue / PR 补充兼容性记录。)*
+
+### 实机验收输出示例（高大全版）
 
 ```text
 # /etc/board.json 核心字段 & LAN DHCP（首次开机自动生效）
