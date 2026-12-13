@@ -1,23 +1,13 @@
 # NEVER commit personal device backups (contains SN/MAC/caldata/flash dumps)!
 backups/
 
-# Build logs & staging artifacts
+# Build logs & temporary staging
 *.log
 *.tmp
 flash_staging/
 
-# Large firmware binaries (published via GitHub Releases instead of git)
-firmware/
-*.bin
-*.itb
-*.img
-*.tar.gz
-*.zip
-
-# Prebuilt tool binaries (published via GitHub Releases; source kept in repo)
+# Upstream zteOnu source clone (only keep compiled tools/zteOnu.exe)
 tools/zteOnu-src/
-tools/zteOnu.exe
-tools/mtd_flash_aarch64
 
 # Python cache
 __pycache__/

@@ -19,14 +19,13 @@
 
 ## 二、一键免拆部署教程（支持多台批量刷机）
 
-### 第 1 步：下载仓库与 Release 固件/工具
-1. 克隆或下载本仓库到本地目录（例如 `C:\ZWRT-G7615AV5`），确保本机已安装 **Python 3** 和 Windows 自带 **OpenSSH (`ssh`)**。
-2. 前往本仓库 [Releases](https://github.com/vhu231/ZWRT-G7615AV5/releases) 下载对应文件并按如下路径放置：
-   - `tools\zteOnu.exe` ← `zteOnu-v3-windows-amd64.exe`（改名为 `zteOnu.exe`，支持 2024–2026 V3 协议）
-   - `tools\mtd_flash_aarch64` ← `mtd_flash_aarch64`（静态 ARM64 坏块安全烧录器）
-   - `firmware\lite\zwrt-zte-zx279133-zte_g7615av5-initramfs.itb` ← `zwrt-g7615av5-transit-initramfs.itb`
-   - `firmware\full\zwrt-zte-zx279133-zte_g7615av5-squashfs-sysupgrade.bin` ← `zwrt-g7615av5-full-istore-squashfs-sysupgrade.bin`
-   - `firmware\lite\zwrt-zte-zx279133-zte_g7615av5-squashfs-sysupgrade.bin` ← `zwrt-g7615av5-lite-squashfs-sysupgrade.bin`（如需精简版）
+### 第 1 步：下载本仓库（开箱即用，已内置全部固件与工具）
+直接克隆或下载本仓库 ZIP 到本地目录（例如 `C:\ZWRT-G7615AV5`），确保本机已安装 **Python 3** 和 Windows 自带 **OpenSSH (`ssh`)** 即可——**仓库内已直接打包好以下全部预编译固件与工具，无需再去 Release 手动下载搬运**：
+- `tools\zteOnu.exe`（支持 2024–2026 `webFac` V3 协议）
+- `tools\mtd_flash_aarch64`（静态 ARM64 坏块安全烧录器）
+- `firmware\lite\zwrt-zte-zx279133-zte_g7615av5-initramfs.itb`（阶段 1 过渡内存镜像）
+- `firmware\full\zwrt-zte-zx279133-zte_g7615av5-squashfs-sysupgrade.bin`（高大全版正式固件）
+- `firmware\lite\zwrt-zte-zx279133-zte_g7615av5-squashfs-sysupgrade.bin`（精简版正式固件）
 
 ### 第 2 步：电脑网卡前置设置（**必做前提**，批量刷多台只需设置一次）
 以**管理员身份**打开 PowerShell，将直连光猫的网卡（示例为 `以太网 2`，请替换为你的实际网卡名）修改物理 MAC 为 `000729553557`，并**先设置静态 IP `192.168.1.100 / 255.255.255.0 / 网关 192.168.1.1`**：
