@@ -384,6 +384,10 @@ def main():
     tftp.start()
     print(f"[*] Embedded TFTP server listening on {local_ip}:{tftp.port}")
 
+    CHUNK_BYTES = 16 * 1024 * 1024  # 16 MiB chunks so low-free /tmp never runs out of space
+    BLK_SIZE = 131072
+    CHUNK_BLKS = CHUNK_BYTES // BLK_SIZE
+
     sha_records = []
     try:
         for dev, size, erasesize, name in targets:
@@ -392,36 +396,64 @@ def main():
             local_file = backup_dir / fname
             print(f"\n[*] Dumping /dev/{dev} ({name}, {size // 1024 // 1024} MiB)...")
             t0 = time.time()
-            dump_out = tc.cmd(
-                f"rm -f /tmp/part.bin && dd if=/dev/{dev} of=/tmp/part.bin bs=131072 && sha256sum /tmp/part.bin",
-                timeout=180.0,
-            )
-            m_sha = re.search(r"([0-9a-fA-F]{64})\s+/tmp/part\.bin", dump_out)
-            if not m_sha:
-                raise RuntimeError(f"Failed to dump/hash /dev/{dev}:\n{dump_out}")
-            remote_sha = m_sha.group(1).lower()
 
-            print(f"    Transferring {fname} via TFTP...")
-            tftp_out = tc.cmd(
-                f"tftp -p -l /tmp/part.bin -r {fname} {local_ip} {tftp.port}; rm -f /tmp/part.bin",
-                timeout=300.0,
-            )
-            # Wait briefly for TFTP writer thread to close file
-            for _ in range(20):
-                if local_file.exists() and local_file.stat().st_size == size:
-                    break
-                time.sleep(0.1)
+            total_blks = size // BLK_SIZE
+            with open(local_file, "wb") as out_f:
+                blk_off = 0
+                part_idx = 0
+                while blk_off < total_blks:
+                    cnt = min(CHUNK_BLKS, total_blks - blk_off)
+                    expected_chunk = cnt * BLK_SIZE
+                    chunk_name = fname if total_blks <= CHUNK_BLKS else f"{fname}.part{part_idx}"
+                    chunk_path = backup_dir / chunk_name
+                    dd_cmd = (
+                        f"rm -f /tmp/part.bin && dd if=/dev/{dev} of=/tmp/part.bin bs={BLK_SIZE} skip={blk_off} count={cnt} 2>&1 "
+                        f"&& sha256sum /tmp/part.bin"
+                    )
+                    dump_out = tc.cmd(dd_cmd, timeout=180.0)
+                    m_sha = re.search(r"([0-9a-fA-F]{64})\s+/tmp/part\.bin", dump_out)
+                    if not m_sha:
+                        raise RuntimeError(f"Failed to dump/hash chunk {part_idx} of /dev/{dev}:\n{dump_out}")
+                    remote_chunk_sha = m_sha.group(1).lower()
 
-            if not local_file.exists():
-                raise RuntimeError(f"TFTP transfer failed for {fname} (file missing). tftp_out={tftp_out}, err={tftp.last_error}")
+                    if total_blks <= CHUNK_BLKS:
+                        print(f"    Transferring {fname} via TFTP...")
+                    else:
+                        print(f"    Transferring {fname} chunk {part_idx + 1} ({expected_chunk // 1024 // 1024} MiB)...")
+
+                    # For single-chunk files, receive into a temp name first so we don't collide with open(local_file)
+                    rx_name = f"{fname}.rx{part_idx}"
+                    rx_path = backup_dir / rx_name
+                    tftp_out = tc.cmd(
+                        f"tftp -p -l /tmp/part.bin -r {rx_name} {local_ip} {tftp.port}; rm -f /tmp/part.bin",
+                        timeout=300.0,
+                    )
+                    for _ in range(30):
+                        if rx_path.exists() and rx_path.stat().st_size == expected_chunk:
+                            break
+                        time.sleep(0.1)
+                    if not rx_path.exists() or rx_path.stat().st_size != expected_chunk:
+                        raise RuntimeError(
+                            f"Chunk {part_idx} transfer failed for {fname} "
+                            f"(expected {expected_chunk}, got {rx_path.stat().st_size if rx_path.exists() else 'missing'}). "
+                            f"tftp_out={tftp_out}, err={tftp.last_error}"
+                        )
+                    local_chunk_sha = sha256_file(rx_path)
+                    if local_chunk_sha != remote_chunk_sha:
+                        raise RuntimeError(
+                            f"Chunk {part_idx} SHA-256 mismatch for {fname}: "
+                            f"remote={remote_chunk_sha}, local={local_chunk_sha}"
+                        )
+                    out_f.write(rx_path.read_bytes())
+                    rx_path.unlink(missing_ok=True)
+                    blk_off += cnt
+                    part_idx += 1
+
             actual_size = local_file.stat().st_size
             if actual_size != size:
-                raise RuntimeError(f"Size mismatch for {fname}: expected {size}, got {actual_size}. err={tftp.last_error}")
+                raise RuntimeError(f"Size mismatch for {fname}: expected {size}, got {actual_size}")
 
             local_sha = sha256_file(local_file)
-            if local_sha != remote_sha:
-                raise RuntimeError(f"SHA-256 mismatch for {fname}: remote={remote_sha}, local={local_sha}")
-
             dt = time.time() - t0
             speed = (size / (1024 * 1024)) / max(dt, 0.01)
             print(f"    [OK] {fname} ({size} bytes, {dt:.1f}s, {speed:.2f} MiB/s) sha256={local_sha[:16]}...")

@@ -37,6 +37,22 @@ ZWRT_MTDPARTS = (
     "6m@0x1100000(middle),16m@0x1700000(kernel),217m@0x2700000(ubi)"
 )
 ZWRT_BOOTCMD = "mtd read spi-nand0 0x88000000 0x1700000 0x1400000; bootm 0x88000000#config-1; zxboot"
+
+
+def make_bootcmd(initramfs_flash_addr: int, initramfs_read_len: int) -> str:
+    """Build U-Boot bootcmd.
+    If initramfs is flashed directly at 0x1700000 (kernel1), use the single-target bootcmd.
+    Otherwise (running on rootfs1 or skipped bad blocks in kernel1/kernel2), try permanent ZWRT
+    at 0x1700000 first, then fall back to the verified bad-block-free initramfs window for Stage 1,
+    and finally fall back to stock zxboot.
+    """
+    if initramfs_flash_addr == 0x1700000:
+        return ZWRT_BOOTCMD
+    return (
+        f"mtd read spi-nand0 0x88000000 0x1700000 0x1400000; bootm 0x88000000#config-1; "
+        f"mtd read spi-nand0 0x88000000 0x{initramfs_flash_addr:x} 0x{initramfs_read_len:x}; "
+        f"bootm 0x88000000#config-1; zxboot"
+    )
 ENV_OFFSET = 0x280000
 ENV_SIZE = 0x20000
 ERASE_SIZE = 0x20000
@@ -44,7 +60,7 @@ WRITE_SIZE = 2048
 MAX_INITRAMFS_SIZE = 20 * 1024 * 1024
 
 
-def build_uboot_env_block(orig_env_bytes: bytes) -> bytes:
+def build_uboot_env_block(orig_env_bytes: bytes, bootcmd: str = ZWRT_BOOTCMD) -> bytes:
     if len(orig_env_bytes) != ENV_SIZE:
         raise ValueError(f"Expected {ENV_SIZE} bytes for U-Boot env, got {len(orig_env_bytes)}")
     stored_crc = struct.unpack("<I", orig_env_bytes[:4])[0]
@@ -68,7 +84,7 @@ def build_uboot_env_block(orig_env_bytes: bytes) -> bytes:
 
     env_map["mtdparts"] = ZWRT_MTDPARTS
     env_map["initrd_high"] = "0x8f800000"
-    env_map["bootcmd"] = ZWRT_BOOTCMD
+    env_map["bootcmd"] = bootcmd
 
     # Sort keys alphabetically (standard U-Boot saveenv order)
     encoded = b"\x00".join(f"{k}={env_map[k]}".encode("ascii") for k in sorted(env_map.keys())) + b"\x00\x00"
@@ -194,9 +210,7 @@ def main():
         if not uboot_backup.is_file():
             raise FileNotFoundError(f"Missing {uboot_backup}; refusing to flash without verified u-boot backup!")
 
-        # Build new U-Boot env block from verified backup
         orig_env = uboot_backup.read_bytes()[ENV_OFFSET : ENV_OFFSET + ENV_SIZE]
-        new_env_bytes = build_uboot_env_block(orig_env)
 
         work_dir = backup_dir / "flash_staging"
         work_dir.mkdir(exist_ok=True)
@@ -209,10 +223,6 @@ def main():
         staged_itb.write_bytes(padded_itb)
         itb_sha = hashlib.sha256(padded_itb).hexdigest()
 
-        staged_env = work_dir / "new_uboot_env.bin"
-        staged_env.write_bytes(new_env_bytes)
-        env_sha = hashlib.sha256(new_env_bytes).hexdigest()
-
         mtd_flash_src = Path(args.mtd_flash)
         if not mtd_flash_src.is_file():
             raise FileNotFoundError(f"Missing static aarch64 flasher helper: {mtd_flash_src}")
@@ -221,26 +231,38 @@ def main():
         staged_helper.write_bytes(helper_bytes)
         helper_sha = hashlib.sha256(helper_bytes).hexdigest()
 
-        print(f"\n=== [Stage 1] Flashing initramfs.itb to mtd7 (kernel1) & updating U-Boot env @ 0x280000 ===")
+        print(f"\n=== [Stage 1] Flashing initramfs.itb to idle kernel slot & updating U-Boot env @ 0x280000 ===")
         tc = TelnetClient(args.ip)
         tc.login(t_user, t_pass)
 
-        local_ip = get_local_ip_for(args.ip)
         tftp = SimpleTFTPServer(local_ip, work_dir, port=args.tftp_port)
         tftp.start()
 
         try:
-            # Verify /proc/mtd and active rootfs
+            # Verify /proc/mtd and detect active rootfs slot
             proc_mtd = tc.cmd("cat /proc/mtd")
             cmdline = tc.cmd("cat /proc/cmdline")
-            if 'mtd1: 00300000 00020000 "u-boot"' not in proc_mtd or 'mtd7: 03000000 00020000 "kernel1"' not in proc_mtd:
+            if (
+                'mtd1: 00300000 00020000 "u-boot"' not in proc_mtd
+                or 'mtd7: 03000000 00020000 "kernel1"' not in proc_mtd
+                or 'mtd8: 03000000 00020000 "kernel2"' not in proc_mtd
+            ):
                 raise RuntimeError(f"Unexpected /proc/mtd layout! Aborting:\n{proc_mtd}")
+
             if "root=/dev/mtdblock12" in cmdline:
-                raise RuntimeError(
-                    "Device is currently booted on rootfs1 (mtdblock12 / kernel1)! "
-                    "Writing kernel1 while running from it is unsafe. Switch active slot to rootfs2 first."
-                )
-            print(f"[+] Verified /proc/mtd layout and active rootfs is NOT kernel1 ({cmdline.strip()[:90]}...)")
+                target_mtd = "/dev/mtd8"
+                target_base = 0x04700000
+                target_size = 0x03000000
+                target_desc = "mtd8 (kernel2 @ 0x04700000, idle while running rootfs1)"
+                print(f"[+] Active stock rootfs is rootfs1 (mtdblock12) -> flashing initramfs to IDLE {target_desc}")
+            elif "root=/dev/mtdblock13" in cmdline:
+                target_mtd = "/dev/mtd7"
+                target_base = 0x01700000
+                target_size = 0x03000000
+                target_desc = "mtd7 (kernel1 @ 0x01700000, idle while running rootfs2)"
+                print(f"[+] Active stock rootfs is rootfs2 (mtdblock13) -> flashing initramfs to IDLE {target_desc}")
+            else:
+                raise RuntimeError(f"Unrecognized active rootfs in /proc/cmdline! Aborting:\n{cmdline}")
 
             # Upload static aarch64 mtd_flash helper to /tmp
             tc.cmd(f"rm -f /tmp/itb.bin /tmp/env.bin /tmp/verify.bin /tmp/mtd_flash")
@@ -256,24 +278,48 @@ def main():
                 raise RuntimeError(f"initramfs TFTP SHA-256 mismatch! Expected {itb_sha}, got:\n{out}")
             print(f"[+] /tmp/itb.bin SHA-256 verified ({itb_sha[:16]}...)")
 
-            # Upload new_uboot_env.bin to /tmp
+            # Pre-scan bad blocks, automatically advance past any bad block to find a contiguous clean window
+            mtd_offset = 0
+            while True:
+                if mtd_offset + erase_len > target_size:
+                    raise RuntimeError(
+                        f"No contiguous {erase_len:#x}-byte bad-block-free window found in {target_mtd} (size {target_size:#x})! "
+                        f"Aborting BEFORE touching U-Boot env."
+                    )
+                print(f"[*] Flashing /tmp/itb.bin to {target_mtd} @ 0x{mtd_offset:x} (len=0x{pad_len:x}, bad-block safe)...")
+                out = tc.cmd(f"/tmp/mtd_flash write {target_mtd} 0x{mtd_offset:x} /tmp/itb.bin", timeout=240.0)
+                print(f"    {out}")
+                if "MTD_FLASH_OK:" in out:
+                    break
+                m_bb = re.search(r"bad block detected at 0x([0-9a-fA-F]+)", out)
+                if m_bb:
+                    bb_off = int(m_bb.group(1), 16)
+                    next_off = ((bb_off // ERASE_SIZE) + 1) * ERASE_SIZE
+                    print(f"[!] Bad block at {target_mtd}+0x{bb_off:x}; skipping to clean window starting at 0x{next_off:x}")
+                    mtd_offset = next_off
+                    continue
+                raise RuntimeError(f"mtd_flash {target_mtd} failed! Aborting BEFORE touching U-Boot env:\n{out}")
+
+            # Free /tmp/itb.bin before readback verify so /tmp only needs ~17 MiB free
+            print(f"[*] Double-checking {target_mtd} @ 0x{mtd_offset:x} readback SHA-256 via mtd_debug...")
+            out = tc.cmd(f"rm -f /tmp/itb.bin && mtd_debug read {target_mtd} 0x{mtd_offset:x} 0x{pad_len:x} /tmp/verify.bin && sha256sum /tmp/verify.bin && rm -f /tmp/verify.bin", timeout=180.0)
+            if itb_sha not in out.lower():
+                raise RuntimeError(f"CRITICAL: {target_mtd} readback SHA-256 mismatch! Aborting BEFORE touching U-Boot env!\nExpected: {itb_sha}\nGot:\n{out}")
+            print(f"[+] {target_mtd} @ 0x{mtd_offset:x} readback 100% VERIFIED ({itb_sha[:16]}...)")
+
+            # Build & upload U-Boot env block pointing to the exact verified initramfs flash address
+            initramfs_flash_addr = target_base + mtd_offset
+            bootcmd_to_write = make_bootcmd(initramfs_flash_addr, erase_len)
+            print(f"[+] Setting bootcmd for initramfs @ 0x{initramfs_flash_addr:x}: {bootcmd_to_write}")
+            new_env_bytes = build_uboot_env_block(orig_env, bootcmd=bootcmd_to_write)
+            staged_env = work_dir / "new_uboot_env.bin"
+            staged_env.write_bytes(new_env_bytes)
+            env_sha = hashlib.sha256(new_env_bytes).hexdigest()
+
             out = tc.cmd(f"tftp -g -r new_uboot_env.bin -l /tmp/env.bin {local_ip} {tftp.port} && sha256sum /tmp/env.bin", timeout=60.0)
             if env_sha not in out.lower():
                 raise RuntimeError(f"new_uboot_env.bin TFTP SHA-256 mismatch! Expected {env_sha}, got:\n{out}")
             print(f"[+] /tmp/env.bin SHA-256 verified ({env_sha[:16]}...)")
-
-            # Pre-scan bad blocks, erase, write & verify mtd7 (kernel1 @ 0x01700000)
-            print(f"[*] Flashing /tmp/itb.bin to /dev/mtd7 @ 0x0 (len=0x{pad_len:x}, bad-block safe)...")
-            out = tc.cmd(f"/tmp/mtd_flash write /dev/mtd7 0x0 /tmp/itb.bin", timeout=240.0)
-            print(f"    {out}")
-            if "MTD_FLASH_OK:" not in out:
-                raise RuntimeError(f"mtd_flash /dev/mtd7 failed! Aborting BEFORE touching U-Boot env:\n{out}")
-
-            print(f"[*] Double-checking /dev/mtd7 readback SHA-256 via mtd_debug...")
-            out = tc.cmd(f"mtd_debug read /dev/mtd7 0x0 0x{pad_len:x} /tmp/verify.bin && sha256sum /tmp/verify.bin && rm -f /tmp/verify.bin /tmp/itb.bin", timeout=180.0)
-            if itb_sha not in out.lower():
-                raise RuntimeError(f"CRITICAL: /dev/mtd7 readback SHA-256 mismatch! Aborting BEFORE touching U-Boot env!\nExpected: {itb_sha}\nGot:\n{out}")
-            print(f"[+] /dev/mtd7 readback 100% VERIFIED ({itb_sha[:16]}...)")
 
             # Now erase, write & verify ONLY the single 128 KiB env block at mtd1 @ 0x280000
             print(f"[*] Updating U-Boot env block /dev/mtd1 @ 0x{ENV_OFFSET:x} (len=0x{ENV_SIZE:x})...")
