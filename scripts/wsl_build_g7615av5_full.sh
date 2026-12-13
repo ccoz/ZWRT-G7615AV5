@@ -52,11 +52,9 @@ CONFIG_TARGET_zte_zx279133_DEVICE_zte_g7615av5=y
 # Use Lite transit initramfs.itb for Stage 1; Full only builds sysupgrade.bin
 # CONFIG_TARGET_ROOTFS_INITRAMFS is not set
 
-# iStoreOS core & theme (xz-utils required by luci-app-store tar-xz dependency!)
+# iStoreOS core & theme (xz-utils required by luci-app-store; QuickStart omitted due to incompatibility)
 CONFIG_PACKAGE_xz-utils=y
 CONFIG_PACKAGE_luci-app-store=y
-CONFIG_PACKAGE_luci-app-quickstart=y
-CONFIG_PACKAGE_luci-i18n-quickstart-zh-cn=y
 CONFIG_PACKAGE_luci-lib-taskd=y
 CONFIG_PACKAGE_luci-theme-argon=y
 CONFIG_PACKAGE_luci-app-argon-config=y
