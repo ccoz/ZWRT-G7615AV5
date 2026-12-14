@@ -6,7 +6,7 @@ on:
       apply_pr219:
         description: 'Apply upstream PR #219 (ZX279051 NBASE-T soft-AN) if not yet merged'
         required: false
-        default: true
+        default: false
         type: boolean
       publish_release:
         description: 'Publish GitHub Release with built firmware & tools'
@@ -100,6 +100,34 @@ jobs:
           restore-keys: |
             zwrt-dl-g7615av5-
 
+      - name: Cache ccache compiler cache
+        uses: actions/cache@v4
+        with:
+          path: zwrt/.ccache
+          key: zwrt-ccache-g7615av5-${{ env.UPSTREAM_SHA }}
+          restore-keys: |
+            zwrt-ccache-g7615av5-
+
+      - name: Cache host tools & cross-toolchain
+        id: cache-toolchain
+        uses: actions/cache@v4
+        with:
+          path: |
+            zwrt/staging_dir/host
+            zwrt/staging_dir/hostpkg
+            zwrt/staging_dir/toolchain-*
+          key: zwrt-toolchain-g7615av5-${{ hashFiles('zwrt/tools/**', 'zwrt/toolchain/**', 'zwrt/include/toolchain-build.mk') }}
+
+      - name: Configure ccache & refresh toolchain stamps
+        run: |
+          mkdir -p zwrt/.ccache
+          CCACHE_DIR="$PWD/zwrt/.ccache" ccache -M 2G
+          CCACHE_DIR="$PWD/zwrt/.ccache" ccache -z
+          if [ "${{ steps.cache-toolchain.outputs.cache-hit }}" = "true" ]; then
+            echo "Toolchain cache hit! Refreshing stamp timestamps..."
+            find zwrt/staging_dir/host/stamp zwrt/staging_dir/toolchain-*/stamp -type f -exec touch {} + 2>/dev/null || true
+          fi
+
       - name: Build Stage 1 - Lite edition + Transit initramfs.itb
         run: |
           cd zwrt
@@ -112,6 +140,7 @@ jobs:
           CONFIG_TARGET_zte_zx279133=y
           CONFIG_TARGET_zte_zx279133_DEVICE_zte_g7615av5=y
           CONFIG_TARGET_ROOTFS_INITRAMFS=y
+          CONFIG_CCACHE=y
           EOF
           make defconfig
           make download -j"$(nproc)"
@@ -156,6 +185,7 @@ jobs:
           CONFIG_TARGET_zte_zx279133=y
           CONFIG_TARGET_zte_zx279133_DEVICE_zte_g7615av5=y
           # CONFIG_TARGET_ROOTFS_INITRAMFS is not set
+          CONFIG_CCACHE=y
 
           # iStoreOS core & theme (xz-utils required by luci-app-store; QuickStart omitted)
           CONFIG_PACKAGE_xz-utils=y
@@ -228,6 +258,7 @@ jobs:
 
           cp -v bin/targets/zte/zx279133/*g7615av5*squashfs-sysupgrade.bin ../release_assets/zwrt-g7615av5-full-istore-squashfs-sysupgrade.bin
           cp -v bin/targets/zte/zx279133/*g7615av5*.manifest ../release_assets/zwrt-g7615av5-full-istore.manifest
+          CCACHE_DIR="$PWD/.ccache" ccache -s || true
 
       - name: Bundle flashing tools & generate SHA256SUMS.txt
         run: |
