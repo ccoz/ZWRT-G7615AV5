@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
-# Build ZWRT for ZTE ZXHN G7615AV5 from source: Full edition (FTTR master, no iStore).
+# Build ZWRT for ZTE ZXHN G7615AV5 from source: WAN Router edition
+# (USB-Net + 2.5G/GE WAN, MaoFan theme + dashboard, default LAN IP 192.168.10.1,
+#  NPU usb_wan_egress=direct, PON/FTTR/Mesh/Usteer trimmed).
 # Same recipe as the "Build Stage 2" step of .github/workflows/build-zwrt-g7615av5.yml.
 # Only sysupgrade.bin is built; Stage 1 flashing uses the compact transit initramfs.itb.
 #
@@ -14,30 +16,90 @@ build_full() {
   cd "$BUILD_DIR"
 
   zwrt_patch_tree
-  rm -rf "$BUILD_DIR/package/luci-theme-winbox"
+  rm -rf "$BUILD_DIR/package/luci-theme-winbox" \
+         "$BUILD_DIR/package/luci-theme-maofan" \
+         "$BUILD_DIR/package/luci-app-maofan" \
+         "$BUILD_DIR/package/maofan-data" \
+         "$BUILD_DIR/package/maofan-stun"
 
-  echo "[*] Staging custom rootfs overlay (files/ + files-full/: tuning, Argon-only theme, FTTR master)"
-  zwrt_stage_overlay files files-full
-  rm -rf "$BUILD_DIR/files/www/luci-static/resources/winbox"
+  echo "[*] Installing MaoFan theme & dashboard packages (huladabang/luci-theme-maofan)"
+  local mf_cache="${MAOFAN_SRC:-$HOME/luci-theme-maofan}"
+  if [ -z "${MAOFAN_SRC:-}" ]; then
+    if [ -d "$mf_cache/.git" ]; then
+      git -C "$mf_cache" fetch --depth 1 origin main && git -C "$mf_cache" reset --hard FETCH_HEAD
+    else
+      rm -rf "$mf_cache"
+      git clone --depth 1 https://github.com/huladabang/luci-theme-maofan.git "$mf_cache"
+    fi
+  fi
+  for pkg in luci-theme-maofan luci-app-maofan maofan-data maofan-stun; do
+    cp -a "$mf_cache/packages/$pkg" "$BUILD_DIR/package/$pkg"
+    find "$BUILD_DIR/package/$pkg" -type d -exec chmod 0755 {} +
+    find "$BUILD_DIR/package/$pkg" -type f -exec chmod 0644 {} +
+  done
+  # Make MaoFan the active default theme on first boot
+  cat > "$BUILD_DIR/package/luci-theme-maofan/root/etc/uci-defaults/30-luci-theme-maofan" <<'MFEOF'
+#!/bin/sh
+uci -q set luci.themes.Maofan=/luci-static/maofan
+uci -q set luci.main.mediaurlbase=/luci-static/maofan
+uci commit luci
+exit 0
+MFEOF
+  chmod 0755 \
+    "$BUILD_DIR/package/luci-theme-maofan/root/etc/uci-defaults/30-luci-theme-maofan" \
+    "$BUILD_DIR/package/maofan-data/root/etc/init.d/maofan-collector" \
+    "$BUILD_DIR/package/maofan-data/root/usr/libexec/maofan-run" \
+    "$BUILD_DIR/package/maofan-data/root/usr/libexec/maofan-upgrade.sh" \
+    "$BUILD_DIR/package/maofan-data/root/usr/libexec/rpcd/maofan"
 
-  echo "[*] Switching board & luci-light default theme to Argon and dropping forced luci-proto-wireguard"
-  python3 - <<'PYTHEME'
+  echo "[*] Staging custom rootfs overlay (files/: ZRAM/NTP/LAN multicast tuning)"
+  zwrt_stage_overlay files
+
+  echo "[*] Applying WAN-edition board defaults (MaoFan theme, no PON/FTTR/Mesh UI, 192.168.10.1, usb_wan_egress=direct)"
+  python3 - <<'PYWAN'
 from pathlib import Path
 
+# 1. pon-onus.mk: switch default theme to MaoFan and drop luci-app-zte-pon (+ zh-cn)
 pon_mk = Path("target/linux/zte/image/pon-onus.mk")
 s = pon_mk.read_text(encoding="utf-8")
-s2 = s.replace("luci-theme-bootstrap luci-theme-design", "luci-theme-argon")
+s2 = s.replace("luci-theme-bootstrap luci-theme-design", "luci-theme-maofan")
+s2 = s2.replace("zte-pon-tools luci-app-zte-pon luci-i18n-zte-pon-zh-cn", "zte-pon-tools")
 if s2 != s:
     pon_mk.write_text(s2, encoding="utf-8")
     print("  [+] Updated", pon_mk)
 
+# 2. Config.in: drop forced selects for luci-proto-wireguard and luci-app-zte-pon
 cfg_in = Path("target/linux/zte/image/Config.in")
 c = cfg_in.read_text(encoding="utf-8")
-c2 = "\n".join(line for line in c.splitlines() if "select PACKAGE_luci-proto-wireguard" not in line) + "\n"
+c2 = "\n".join(
+    line for line in c.splitlines()
+    if "select PACKAGE_luci-proto-wireguard" not in line
+    and "select PACKAGE_luci-app-zte-pon" not in line
+) + "\n"
 if c2 != c:
     cfg_in.write_text(c2, encoding="utf-8")
-    print("  [+] Removed forced luci-proto-wireguard select from", cfg_in)
+    print("  [+] Updated", cfg_in)
 
+# 3. zte_g7615av5.mk: remove FTTR (zte-fttrd, luci-app-zte-fttr) and Mesh (zmesh*)
+board_mk = Path("target/linux/zte/image/boards/community/zte_g7615av5.mk")
+b = board_mk.read_text(encoding="utf-8")
+drop_board = {"zte-fttrd", "luci-app-zte-fttr", "zmesh-agent", "zmeshd", "zmesh-ctl", "luci-app-zmesh"}
+b_lines = []
+for line in b.splitlines():
+    tok = line.strip().rstrip("\\").strip()
+    if tok in drop_board:
+        continue
+    b_lines.append(line)
+# Ensure last package line in DEVICE_PACKAGES does not have a dangling trailing backslash
+for i in range(len(b_lines) - 1):
+    if b_lines[i + 1].strip().startswith("SUPPORTED_DEVICES") and b_lines[i].rstrip().endswith("\\"):
+        b_lines[i] = b_lines[i].rstrip()[:-1].rstrip()
+b2 = "\n".join(b_lines) + "\n"
+if b2 != b:
+    board_mk.write_text(b2, encoding="utf-8")
+    print("  [+] Updated", board_mk)
+
+# 4. zte.mk: default npu module parameter to usb_wan_egress=direct
 zte_mk = Path("package/kernel/linux/modules/zte.mk")
 z = zte_mk.read_text(encoding="utf-8")
 old_mp = "MODPARAMS.npu:=vlan_offload=$(if $(CONFIG_ZTE_NPU_VLAN_OFFLOAD),1,0)"
@@ -47,31 +109,86 @@ if new_mp not in z:
         raise SystemExit(f"Could not find MODPARAMS.npu in {zte_mk}")
     zte_mk.write_text(z.replace(old_mp, new_mp, 1), encoding="utf-8")
     print("  [+] Enabled usb_wan_egress=direct default in", zte_mk)
-PYTHEME
-  rm -f tmp/.targetinfo tmp/.config-target.in bin/targets/zte/zx279133/packages/kmod-zte-npu-[0-9]*.apk
-  rm -rf build_dir/target-*/linux-zte_zx279133/packages/ipkg-*/kmod-zte-npu build_dir/target-*/linux-zte_zx279133/packages/apk-*/kmod-zte-npu build_dir/target-*/linux-zte_zx279133/packages/.pkgdir/kmod-zte-npu build_dir/target-*/linux-zte_zx279133/packages/.pkgdir/kmod-zte-npu.installed
 
-  echo "[*] Adding extension feed & updating feeds (no iStore feed)"
-  zwrt_add_third_feed
+# 5. Default LAN IP: 192.168.1.1 -> 192.168.10.1 (config_generate + 99-zte-onu-network)
+cfg_gen = Path("package/base-files/files/bin/config_generate")
+cg = cfg_gen.read_text(encoding="utf-8")
+old_cg = 'lan) ipad=${ipaddr:-"192.168.1.1"} ;;'
+new_cg = 'lan) ipad=${ipaddr:-"192.168.10.1"} ;;'
+if new_cg not in cg:
+    if old_cg not in cg:
+        raise SystemExit(f"Could not find default LAN IP in {cfg_gen}")
+    cfg_gen.write_text(cg.replace(old_cg, new_cg, 1), encoding="utf-8")
+    print("  [+] Set default LAN IP 192.168.10.1 in", cfg_gen)
+
+onu_net = Path("package/zte/zte-pon-tools/files/99-zte-onu-network")
+on = onu_net.read_text(encoding="utf-8")
+old_on = "uci -q set network.lan.ipaddr=192.168.1.1"
+new_on = "uci -q set network.lan.ipaddr=192.168.10.1"
+if new_on not in on:
+    if old_on not in on:
+        raise SystemExit(f"Could not find default LAN IP in {onu_net}")
+    onu_net.write_text(on.replace(old_on, new_on, 1), encoding="utf-8")
+    print("  [+] Set default LAN IP 192.168.10.1 in", onu_net)
+
+# 6. Keep underlying zte-pon-tools for factory MACs & laser gate, but disable PON optical TX by default
+pon_cfg = Path("package/zte/zte-pon-tools/files/pon.config")
+pc = pon_cfg.read_text(encoding="utf-8")
+old_pc = "\toption enabled '1'"
+new_pc = "\toption enabled '0'"
+if old_pc in pc:
+    pon_cfg.write_text(pc.replace(old_pc, new_pc, 1), encoding="utf-8")
+    print("  [+] Disabled default PON optical TX in", pon_cfg)
+PYWAN
+  rm -f tmp/.targetinfo tmp/.config-target.in \
+        bin/targets/zte/zx279133/packages/kmod-zte-npu-[0-9]*.apk \
+        bin/targets/zte/zx279133/packages/base-files*.apk \
+        bin/packages/*/base/zte-pon-tools*.apk \
+        bin/packages/*/base/luci-theme-maofan*.apk \
+        bin/packages/*/base/luci-app-maofan*.apk \
+        bin/packages/*/base/maofan-data*.apk \
+        bin/packages/*/base/maofan-stun*.apk
+  rm -rf build_dir/target-*/linux-zte_zx279133/packages/ipkg-*/kmod-zte-npu \
+         build_dir/target-*/linux-zte_zx279133/packages/apk-*/kmod-zte-npu \
+         build_dir/target-*/linux-zte_zx279133/packages/.pkgdir/kmod-zte-npu \
+         build_dir/target-*/linux-zte_zx279133/packages/.pkgdir/kmod-zte-npu.installed \
+         build_dir/target-*/linux-zte_zx279133/base-files* \
+         build_dir/target-*/zte-pon-tools* \
+         build_dir/target-*/luci-theme-maofan* \
+         build_dir/target-*/luci-app-maofan* \
+         build_dir/target-*/maofan-data* \
+         build_dir/target-*/maofan-stun*
+
+  echo "[*] Updating feeds (no iStore / no openwrt-third needed)"
+  rm -rf package/feeds/third feeds/third feeds/third.index feeds/third.tmp
+  git -C feeds/luci checkout -- . 2>/dev/null || true
   ./scripts/feeds update -a
 
   python3 - <<'PYLUCI'
+import re
 from pathlib import Path
 
 light_mk = Path("feeds/luci/collections/luci-light/Makefile")
 s = light_mk.read_text(encoding="utf-8")
-s2 = s.replace("+luci-theme-bootstrap", "+luci-theme-argon")
+s2 = re.sub(r"\+luci-theme-[A-Za-z0-9_-]+", "+luci-theme-maofan", s)
 if s2 != s:
     light_mk.write_text(s2, encoding="utf-8")
     print("  [+] Updated", light_mk)
+
+luci_cfg = Path("feeds/luci/modules/luci-base/root/etc/config/luci")
+lc = luci_cfg.read_text(encoding="utf-8")
+lc2 = re.sub(r"option mediaurlbase \S+", "option mediaurlbase /luci-static/maofan", lc)
+if lc2 != lc:
+    luci_cfg.write_text(lc2, encoding="utf-8")
+    print("  [+] Set default mediaurlbase=/luci-static/maofan in", luci_cfg)
 PYLUCI
-  rm -f bin/packages/*/luci/luci-light*.apk bin/packages/*/luci/luci_*.apk
-  rm -rf build_dir/target-*/luci-light*
+  rm -f bin/packages/*/luci/luci-light*.apk bin/packages/*/luci/luci_*.apk bin/packages/*/luci/luci-base*.apk
+  rm -rf build_dir/target-*/luci-light* build_dir/target-*/luci-base*
 
   ./scripts/feeds update -i luci
   ./scripts/feeds install -a
 
-  echo "[*] Configuring zte_g7615av5 Full (Argon-only, trimmed apps, USB-Net, 1 MiB SquashFS)"
+  echo "[*] Configuring zte_g7615av5 WAN edition (MaoFan theme, 192.168.10.1, USB-Net, no PON/FTTR/Mesh/Usteer)"
   cat > .config <<'EOF'
 CONFIG_TARGET_zte=y
 CONFIG_TARGET_zte_zx279133=y
@@ -82,12 +199,18 @@ CONFIG_TARGET_SQUASHFS_BLOCK_SIZE=1024
 CONFIG_DEVEL=y
 CONFIG_CCACHE=y
 
-# Theme & storage/NAS/sharing LuCI apps (Argon-only; Design/Bootstrap/WinBox/FileTransfer/VSFTPD removed)
-CONFIG_PACKAGE_luci-theme-argon=y
-CONFIG_PACKAGE_luci-app-argon-config=y
-CONFIG_PACKAGE_luci-i18n-argon-config-zh-cn=y
+# Theme & dashboard (MaoFan-only; Argon/Design/Bootstrap/WinBox removed)
+CONFIG_PACKAGE_luci-theme-maofan=y
+CONFIG_PACKAGE_luci-app-maofan=y
+CONFIG_PACKAGE_maofan-data=y
+CONFIG_PACKAGE_maofan-stun=y
+# CONFIG_PACKAGE_luci-theme-argon is not set
+# CONFIG_PACKAGE_luci-app-argon-config is not set
+# CONFIG_PACKAGE_luci-i18n-argon-config-zh-cn is not set
 # CONFIG_PACKAGE_luci-theme-bootstrap is not set
 # CONFIG_PACKAGE_luci-theme-design is not set
+
+# Storage / NAS / sharing LuCI apps (FileTransfer & VSFTPD removed)
 CONFIG_PACKAGE_luci-app-diskman=y
 CONFIG_PACKAGE_luci-i18n-diskman-zh-cn=y
 CONFIG_PACKAGE_luci-app-samba4=y
@@ -98,7 +221,20 @@ CONFIG_PACKAGE_luci-compat=y
 CONFIG_PACKAGE_luci-lib-ipkg=y
 CONFIG_PACKAGE_luci-ssl-openssl=y
 
-# ZWRT built-in & router LuCI apps (OpenVPN Server, DDNS, Vlmcsd, fwupdate, FlowProxy, Lumen, IPTV, WireGuard LuCI removed)
+# Router LuCI apps (PON UI, FTTR, Mesh, Usteer, IPTV, FlowProxy, Lumen, WireGuard UI, OpenVPN, DDNS, Vlmcsd, fwupdate removed)
+# CONFIG_PACKAGE_luci-app-zte-pon is not set
+# CONFIG_PACKAGE_luci-i18n-zte-pon-zh-cn is not set
+# CONFIG_PACKAGE_zte-fttrd is not set
+# CONFIG_PACKAGE_luci-app-zte-fttr is not set
+# CONFIG_PACKAGE_zmeshd is not set
+# CONFIG_PACKAGE_zmeshd-ir is not set
+# CONFIG_PACKAGE_zmesh-agent is not set
+# CONFIG_PACKAGE_zmesh-ctl is not set
+# CONFIG_PACKAGE_luci-app-zmesh is not set
+# CONFIG_PACKAGE_luci-i18n-zmesh-zh-cn is not set
+# CONFIG_PACKAGE_usteer is not set
+# CONFIG_PACKAGE_luci-app-usteer is not set
+# CONFIG_PACKAGE_luci-i18n-usteer-zh-cn is not set
 # CONFIG_PACKAGE_luci-app-zte-iptv is not set
 # CONFIG_PACKAGE_luci-i18n-zte-iptv-zh-cn is not set
 # CONFIG_PACKAGE_zte-iptv-msd is not set
@@ -114,8 +250,6 @@ CONFIG_PACKAGE_luci-app-upnp=y
 CONFIG_PACKAGE_luci-i18n-upnp-zh-cn=y
 CONFIG_PACKAGE_luci-app-wol=y
 CONFIG_PACKAGE_luci-i18n-wol-zh-cn=y
-CONFIG_PACKAGE_luci-app-usteer=y
-CONFIG_PACKAGE_luci-i18n-usteer-zh-cn=y
 CONFIG_PACKAGE_luci-app-zte-audit=y
 # CONFIG_PACKAGE_luci-app-lumen is not set
 # CONFIG_PACKAGE_luci-proto-wireguard is not set

@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag, e.g. v2026.12.17 (notes read from .github/release-notes/<tag>.md)'
+        description: 'Release tag, e.g. v2026.12.22-689ef5ed57-wan (notes read from .github/release-notes/<tag>.md)'
         required: true
         type: string
 
@@ -17,14 +17,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Verify Full firmware (USB NIC drivers, BootWeb & SHA-256)
+      - name: Verify WAN firmware (USB NIC drivers, MaoFan, 192.168.10.1, BootWeb & SHA-256)
         run: |
           sudo apt-get update -y && sudo apt-get install -y squashfs-tools
           bash scripts/verify_full_firmware.sh \
             firmware/zwrt-zte-zx279133-zte_g7615av5-squashfs-sysupgrade.bin \
             firmware/zwrt-zte-zx279133-zte_g7615av5.manifest \
             firmware/sha256sums
-          (cd firmware/lite && sha256sum -c sha256sums)
 
       - name: Assemble release assets from firmware/ and tools/
         env:
@@ -32,10 +31,8 @@ jobs:
         run: |
           mkdir -p release_assets
           cp -v firmware/zwrt-zte-zx279133-zte_g7615av5-initramfs.itb "release_assets/zwrt-g7615av5-transit-initramfs-${TAG}.itb"
-          cp -v firmware/zwrt-zte-zx279133-zte_g7615av5-squashfs-sysupgrade.bin "release_assets/zwrt-g7615av5-full-squashfs-sysupgrade-${TAG}.bin"
-          cp -v firmware/zwrt-zte-zx279133-zte_g7615av5.manifest "release_assets/zwrt-g7615av5-full-${TAG}.manifest"
-          cp -v firmware/lite/zwrt-zte-zx279133-zte_g7615av5-lite-squashfs-sysupgrade.bin "release_assets/zwrt-g7615av5-lite-squashfs-sysupgrade-${TAG}.bin"
-          cp -v firmware/lite/zwrt-zte-zx279133-zte_g7615av5-lite.manifest "release_assets/zwrt-g7615av5-lite-${TAG}.manifest"
+          cp -v firmware/zwrt-zte-zx279133-zte_g7615av5-squashfs-sysupgrade.bin "release_assets/zwrt-g7615av5-wan-squashfs-sysupgrade-${TAG}.bin"
+          cp -v firmware/zwrt-zte-zx279133-zte_g7615av5.manifest "release_assets/zwrt-g7615av5-wan-${TAG}.manifest"
           cp -v tools/zteOnu.exe release_assets/zteOnu-v3-windows-amd64.exe
           cp -v tools/mtd_flash_aarch64 release_assets/mtd_flash_aarch64
           cp -v tools/bootweb-g7615av5.uImage release_assets/bootweb-g7615av5.uImage
@@ -54,7 +51,7 @@ jobs:
             gh release upload "$TAG" release_assets/* --clobber
           else
             gh release create "$TAG" release_assets/* --target "$GITHUB_SHA" \
-              --title "ZWRT G7615AV5 ${TAG} (Full USB-Net + Lite + 免拆工具)" \
+              --title "ZWRT G7615AV5 ${TAG} (WAN 纯路由版 / MaoFan 主题 + 免拆工具)" \
               --notes-file "$NOTES"
           fi
           gh release view "$TAG" --json url --jq .url

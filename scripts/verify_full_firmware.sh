@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Verify a built G7615AV5 Full sysupgrade image (USB NIC drivers, BootWeb support,
+# Verify a built G7615AV5 WAN-edition sysupgrade image (USB NIC drivers, MaoFan theme,
+# default LAN IP 192.168.10.1, NPU usb_wan_egress=direct, BootWeb unified-UBI support,
 # rootfs permissions, manifest entries, and optional sha256sums).
 #
 # Usage:
@@ -20,7 +21,7 @@ if [ -n "$SHAFILE" ]; then
   (cd "$(dirname "$SHAFILE")" && sha256sum -c "$(basename "$SHAFILE")")
 fi
 
-echo "[*] Checking manifest for required USB networking & core packages..."
+echo "[*] Checking manifest for required USB networking, MaoFan & core packages..."
 REQUIRED_PKGS=(
   kmod-usb-net
   kmod-usb-net-rndis
@@ -50,17 +51,17 @@ REQUIRED_PKGS=(
   comgt-ncm
   luci-proto-ncm
   usbutils
-  luci-theme-argon
-  luci-i18n-argon-config-zh-cn
+  luci-theme-maofan
+  luci-app-maofan
+  maofan-data
+  maofan-stun
   luci-base
   luci-mod-admin-full
   luci-app-firewall
-  luci-app-zmesh
-  zmeshd
-  zmesh-agent
   uhttpd
   default-settings-chn
   zte-core
+  zte-pon-tools
   zte-wlan-caldata
 )
 missing_pkgs=0
@@ -75,6 +76,9 @@ echo "  [+] All ${#REQUIRED_PKGS[@]} required manifest packages present"
 
 echo "[*] Checking manifest to ensure removed themes & apps are absent..."
 FORBIDDEN_PKGS=(
+  luci-theme-argon
+  luci-app-argon-config
+  luci-i18n-argon-config-zh-cn
   luci-theme-design
   luci-theme-bootstrap
   luci-theme-winbox
@@ -98,6 +102,19 @@ FORBIDDEN_PKGS=(
   zte-iptv-msd
   zte-iptv-omcproxy
   luci-proto-wireguard
+  luci-app-zte-pon
+  luci-i18n-zte-pon-zh-cn
+  zte-fttrd
+  luci-app-zte-fttr
+  zmeshd
+  zmeshd-ir
+  zmesh-agent
+  zmesh-ctl
+  luci-app-zmesh
+  luci-i18n-zmesh-zh-cn
+  usteer
+  luci-app-usteer
+  luci-i18n-usteer-zh-cn
 )
 present_forbidden=0
 for pkg in "${FORBIDDEN_PKGS[@]}"; do
@@ -190,12 +207,11 @@ REQUIRED_FILES=(
   sbin/uqmi
   sbin/umbim
   lib/preinit/86_zte_wlan_caldata
-  etc/uci-defaults/80-zwrt-zmesh-edition
-  etc/uci-defaults/99-zz-zwrt-argon-only-theme
-  etc/uci-defaults/99-zz-zwrt-usb-wan-direct
   etc/modules.d/30-zte-npu
   etc/modules-boot.d/30-zte-npu
-  www/luci-static/argon/css/cascade.css
+  etc/uci-defaults/30-luci-theme-maofan
+  www/luci-static/maofan/cascade.css
+  usr/libexec/maofan-stun
 )
 missing_files=0
 for f in "${REQUIRED_FILES[@]}"; do
@@ -205,7 +221,7 @@ for f in "${REQUIRED_FILES[@]}"; do
   fi
 done
 [ "$missing_files" -eq 0 ] || { echo "[ERROR] $missing_files required file(s) missing from rootfs" >&2; exit 1; }
-echo "  [+] All ${#REQUIRED_FILES[@]} key USB / BootWeb / ZTE binaries present"
+echo "  [+] All ${#REQUIRED_FILES[@]} key USB / MaoFan / BootWeb / ZTE files present"
 
 echo "[*] Checking NPU USB WAN direct egress default in /etc/modules.d/30-zte-npu..."
 npu_modline="$(unsquashfs -cat "$ROOTFS" etc/modules.d/30-zte-npu | tr -d '\r')"
@@ -214,6 +230,13 @@ if ! printf '%s\n' "$npu_modline" | grep -q 'usb_wan_egress=direct' || ! printf 
   exit 1
 fi
 echo "  [+] /etc/modules.d/30-zte-npu verified: $npu_modline"
+
+echo "[*] Checking default LAN IP (192.168.10.1), MaoFan default theme & PON TX off..."
+unsquashfs -cat "$ROOTFS" bin/config_generate | grep -q '192\.168\.10\.1' || { echo "[ERROR] /bin/config_generate missing 192.168.10.1" >&2; exit 1; }
+unsquashfs -cat "$ROOTFS" etc/uci-defaults/99-zte-onu-network | grep -q '192\.168\.10\.1' || { echo "[ERROR] /etc/uci-defaults/99-zte-onu-network missing 192.168.10.1" >&2; exit 1; }
+unsquashfs -cat "$ROOTFS" etc/config/luci | grep -q '/luci-static/maofan' || { echo "[ERROR] /etc/config/luci not defaulting to /luci-static/maofan" >&2; exit 1; }
+unsquashfs -cat "$ROOTFS" etc/config/pon | grep -q "option enabled '0'" || { echo "[ERROR] /etc/config/pon not defaulting to enabled=0" >&2; exit 1; }
+echo "  [+] Default LAN IP=192.168.10.1, theme=/luci-static/maofan, PON TX=off verified"
 
 echo "[*] Checking BootWeb unified-UBI sysupgrade support in /lib/upgrade/platform.sh..."
 bootweb_hits="$(unsquashfs -cat "$ROOTFS" lib/upgrade/platform.sh | grep -c 'zte_find_ubi_vol "$(zte_find_ubi "$ubi")" kernel' || true)"
@@ -234,4 +257,4 @@ echo "  [+] ROM_WORLD_WRITABLE=0 (PASS)"
 
 echo "[*] Firmware release metadata:"
 unsquashfs -cat "$ROOTFS" etc/openwrt_release | sed 's/^/  /'
-echo "[+] FULL FIRMWARE VERIFICATION PASSED: $(basename "$IMG") ($(stat -c '%s' "$IMG") bytes)"
+echo "[+] WAN FIRMWARE VERIFICATION PASSED: $(basename "$IMG") ($(stat -c '%s' "$IMG") bytes)"

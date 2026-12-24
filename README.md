@@ -1,6 +1,11 @@
 # ZWRT-G7615AV5 — ZTE ZXHN G7615AV5 免拆一键备份、ZTE-BootWeb 恢复台与 ZWRT 刷机工具包
 
-> 🔌 **本 Fork（[`ccoz/ZWRT-G7615AV5`](https://github.com/ccoz/ZWRT-G7615AV5)）USB 网卡增强版说明**：基于上游 [`vhu231/ZWRT-G7615AV5`](https://github.com/vhu231/ZWRT-G7615AV5) 与 [`vhu231/ZWRT-Mod`](https://github.com/vhu231/ZWRT-Mod)，在 **Full 版**中额外内置完整 **USB 网卡 / USB 随身 WiFi / 手机 USB 网络共享驱动**（`rndis_host`、`cdc_ether`、`cdc_ncm`、`huawei_cdc_ncm`、`cdc_mbim`、`qmi_wwan`、`cdc_eem`、`cdc_subset`、`r8152`、`asix`、`ax88179_178a`、`aqc111`、`ipheth` + `usbmuxd`、`usb-modeswitch`、`uqmi`/`umbim`/`comgt-ncm` + LuCI 协议页、`usbutils`），与 `zx279133-wan-ports` NPU USB WAN 硬件卸载列表 100% 对齐。后续可在 GitHub **Actions → `Build ZWRT G7615AV5 (Full + Lite)` → Run workflow** 中填写 `zwrt_ref`（如 `v2026.12.22-689ef5ed57` 或 `next`）一键云端编译、自动运行 `scripts/verify_full_firmware.sh` 校验并发布 Release。
+> 🔌 **本分支（`ccoz/ZWRT-G7615AV5` `WAN` 纯路由分支）说明**：基于上游 [`vhu231/ZWRT-G7615AV5`](https://github.com/vhu231/ZWRT-G7615AV5) 与 [`vhu231/ZWRT-Mod@v2026.12.22-689ef5ed57`](https://github.com/vhu231/ZWRT-Mod)，面向 **USB 随身 Wi-Fi / 有线光猫拨号纯路由场景** 深度精简：
+> - 集成 **[MaoFan（猫点饭）主题与仪表盘](https://github.com/huladabang/luci-theme-maofan)** 为唯一默认主题（移除 Argon / Design / Bootstrap / WinBox）；
+> - 默认管理地址改为 **`http://192.168.10.1`**（与常见光猫 `192.168.1.1` 零冲突）；
+> - 移除 `luci-app-zte-pon`（保留底层 `zte-pon-tools` 读取原厂 MAC 并默认 `pon.main.enabled=0` 关闭光口激光）、FTTR（`zte-fttrd`）、Mesh（`zmesh`）与 `Usteer` 及全部兜底迁移脚本；
+> - 完整内置 18 个 **USB 网卡 / 随身 Wi-Fi / 手机共享驱动**并默认启用 **`npu usb_wan_egress=direct`**（保持 `flow_offloading_hw=1` + Wi-Fi WOE 同时彻底解决 USB WAN `qmg enq_drop` 断流）。
+> - 与 `main` 分支（含 PON/FTTR/Mesh/Argon，默认 `192.168.1.1`）可在**不保留配置（`sysupgrade -n`）**下任意来回互刷。
 
 基于 [fxfall/ZWRT](https://github.com/fxfall/ZWRT)（ImmortalWrt `25.12-SNAPSHOT` + **Linux 7.3.10** + **ZFP V4.0 全栈硬件加速**），面向 **中国移动 ZTE ZXHN G7615AV5（FTTR 主网关，vid=104，256 MiB SPI-NAND）** 打造的**免拆机纯 Telnet 自动化全分区备份与刷机套件**（另附实验性的 `ZTE-BootWeb` 网页版 U-Boot 恢复台），统一内置 **高大全版（Full，无 iStore）** 预编译固件与全套免拆工具。
 

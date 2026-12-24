@@ -172,50 +172,87 @@ jobs:
           p.write_text(s)
           PY
 
-          # Stage custom rootfs overlay (files/ + files-full/: tuning, Argon-only theme, FTTR master)
-          rm -rf package/luci-theme-winbox
-          (export BUILD_DIR="$PWD"; . ../toolkit/scripts/wsl_build_common.sh; zwrt_stage_overlay files files-full)
-          rm -rf files/www/luci-static/resources/winbox
+          # Install MaoFan theme & dashboard packages (huladabang/luci-theme-maofan)
+          rm -rf package/luci-theme-winbox package/luci-theme-maofan package/luci-app-maofan package/maofan-data package/maofan-stun /tmp/luci_theme_maofan
+          git clone --depth 1 https://github.com/huladabang/luci-theme-maofan.git /tmp/luci_theme_maofan
+          for pkg in luci-theme-maofan luci-app-maofan maofan-data maofan-stun; do
+            cp -a "/tmp/luci_theme_maofan/packages/$pkg" "package/$pkg"
+            find "package/$pkg" -type d -exec chmod 0755 {} +
+            find "package/$pkg" -type f -exec chmod 0644 {} +
+          done
+          cat > package/luci-theme-maofan/root/etc/uci-defaults/30-luci-theme-maofan <<'MFEOF'
+          #!/bin/sh
+          uci -q set luci.themes.Maofan=/luci-static/maofan
+          uci -q set luci.main.mediaurlbase=/luci-static/maofan
+          uci commit luci
+          exit 0
+          MFEOF
+          chmod 0755 \
+            package/luci-theme-maofan/root/etc/uci-defaults/30-luci-theme-maofan \
+            package/maofan-data/root/etc/init.d/maofan-collector \
+            package/maofan-data/root/usr/libexec/maofan-run \
+            package/maofan-data/root/usr/libexec/maofan-upgrade.sh \
+            package/maofan-data/root/usr/libexec/rpcd/maofan
 
-          # Switch board & luci-light default theme to Argon, drop forced luci-proto-wireguard, and default NPU USB WAN to direct egress (saving originals for Stage 3 Lite)
+          # Stage custom rootfs overlay (files/: ZRAM/NTP/LAN multicast tuning)
+          (export BUILD_DIR="$PWD"; . ../toolkit/scripts/wsl_build_common.sh; zwrt_stage_overlay files)
+
+          # Apply WAN-edition board defaults (saving originals for Stage 3 Lite)
           cp target/linux/zte/image/pon-onus.mk target/linux/zte/image/pon-onus.mk.orig
           cp target/linux/zte/image/Config.in target/linux/zte/image/Config.in.orig
+          cp target/linux/zte/image/boards/community/zte_g7615av5.mk target/linux/zte/image/boards/community/zte_g7615av5.mk.orig
           cp package/kernel/linux/modules/zte.mk package/kernel/linux/modules/zte.mk.orig
-          python3 - <<'PYTHEME'
+          cp package/base-files/files/bin/config_generate package/base-files/files/bin/config_generate.orig
+          cp package/zte/zte-pon-tools/files/99-zte-onu-network package/zte/zte-pon-tools/files/99-zte-onu-network.orig
+          cp package/zte/zte-pon-tools/files/pon.config package/zte/zte-pon-tools/files/pon.config.orig
+          python3 - <<'PYWAN'
           from pathlib import Path
           pon_mk = Path("target/linux/zte/image/pon-onus.mk")
-          pon_mk.write_text(pon_mk.read_text(encoding="utf-8").replace("luci-theme-bootstrap luci-theme-design", "luci-theme-argon"), encoding="utf-8")
+          s = pon_mk.read_text(encoding="utf-8")
+          s = s.replace("luci-theme-bootstrap luci-theme-design", "luci-theme-maofan")
+          s = s.replace("zte-pon-tools luci-app-zte-pon luci-i18n-zte-pon-zh-cn", "zte-pon-tools")
+          pon_mk.write_text(s, encoding="utf-8")
           cfg_in = Path("target/linux/zte/image/Config.in")
           c = cfg_in.read_text(encoding="utf-8")
-          c2 = "\n".join(line for line in c.splitlines() if "select PACKAGE_luci-proto-wireguard" not in line) + "\n"
+          c2 = "\n".join(line for line in c.splitlines() if "select PACKAGE_luci-proto-wireguard" not in line and "select PACKAGE_luci-app-zte-pon" not in line) + "\n"
           cfg_in.write_text(c2, encoding="utf-8")
+          board_mk = Path("target/linux/zte/image/boards/community/zte_g7615av5.mk")
+          drop_board = {"zte-fttrd", "luci-app-zte-fttr", "zmesh-agent", "zmeshd", "zmesh-ctl", "luci-app-zmesh"}
+          b_lines = [l for l in board_mk.read_text(encoding="utf-8").splitlines() if l.strip().rstrip("\\").strip() not in drop_board]
+          for i in range(len(b_lines) - 1):
+              if b_lines[i + 1].strip().startswith("SUPPORTED_DEVICES") and b_lines[i].rstrip().endswith("\\"):
+                  b_lines[i] = b_lines[i].rstrip()[:-1].rstrip()
+          board_mk.write_text("\n".join(b_lines) + "\n", encoding="utf-8")
           zte_mk = Path("package/kernel/linux/modules/zte.mk")
           z = zte_mk.read_text(encoding="utf-8")
           old_mp = "MODPARAMS.npu:=vlan_offload=$(if $(CONFIG_ZTE_NPU_VLAN_OFFLOAD),1,0)"
           new_mp = "MODPARAMS.npu:=vlan_offload=$(if $(CONFIG_ZTE_NPU_VLAN_OFFLOAD),1,0) usb_wan_egress=direct"
           if new_mp not in z:
-              if old_mp not in z:
-                  raise SystemExit(f"Could not find MODPARAMS.npu in {zte_mk}")
               zte_mk.write_text(z.replace(old_mp, new_mp, 1), encoding="utf-8")
-          PYTHEME
-          rm -f tmp/.targetinfo tmp/.config-target.in bin/targets/zte/zx279133/packages/kmod-zte-npu-[0-9]*.apk
-          rm -rf build_dir/target-*/linux-zte_zx279133/packages/ipkg-*/kmod-zte-npu build_dir/target-*/linux-zte_zx279133/packages/apk-*/kmod-zte-npu build_dir/target-*/linux-zte_zx279133/packages/.pkgdir/kmod-zte-npu build_dir/target-*/linux-zte_zx279133/packages/.pkgdir/kmod-zte-npu.installed
+          cfg_gen = Path("package/base-files/files/bin/config_generate")
+          cfg_gen.write_text(cfg_gen.read_text(encoding="utf-8").replace('lan) ipad=${ipaddr:-"192.168.1.1"} ;;', 'lan) ipad=${ipaddr:-"192.168.10.1"} ;;', 1), encoding="utf-8")
+          onu_net = Path("package/zte/zte-pon-tools/files/99-zte-onu-network")
+          onu_net.write_text(onu_net.read_text(encoding="utf-8").replace("uci -q set network.lan.ipaddr=192.168.1.1", "uci -q set network.lan.ipaddr=192.168.10.1", 1), encoding="utf-8")
+          pon_cfg = Path("package/zte/zte-pon-tools/files/pon.config")
+          pon_cfg.write_text(pon_cfg.read_text(encoding="utf-8").replace("\toption enabled '1'", "\toption enabled '0'", 1), encoding="utf-8")
+          PYWAN
+          rm -f tmp/.targetinfo tmp/.config-target.in bin/targets/zte/zx279133/packages/kmod-zte-npu-[0-9]*.apk bin/targets/zte/zx279133/packages/base-files*.apk bin/packages/*/base/zte-pon-tools*.apk
+          rm -rf build_dir/target-*/linux-zte_zx279133/packages/ipkg-*/kmod-zte-npu build_dir/target-*/linux-zte_zx279133/packages/apk-*/kmod-zte-npu build_dir/target-*/linux-zte_zx279133/packages/.pkgdir/kmod-zte-npu build_dir/target-*/linux-zte_zx279133/packages/.pkgdir/kmod-zte-npu.installed build_dir/target-*/linux-zte_zx279133/base-files* build_dir/target-*/zte-pon-tools*
 
           cp feeds.conf.orig feeds.conf.default
-          cat >> feeds.conf.default <<'EOF'
-          src-git third https://github.com/jjm2473/openwrt-third.git;main
-          EOF
-
           ./scripts/feeds update -a
 
           cp feeds/luci/collections/luci-light/Makefile feeds/luci/collections/luci-light/Makefile.orig
+          cp feeds/luci/modules/luci-base/root/etc/config/luci feeds/luci/modules/luci-base/root/etc/config/luci.orig
           python3 - <<'PYLUCI'
           from pathlib import Path
           light_mk = Path("feeds/luci/collections/luci-light/Makefile")
-          light_mk.write_text(light_mk.read_text(encoding="utf-8").replace("+luci-theme-bootstrap", "+luci-theme-argon"), encoding="utf-8")
+          light_mk.write_text(light_mk.read_text(encoding="utf-8").replace("+luci-theme-bootstrap", "+luci-theme-maofan"), encoding="utf-8")
+          luci_cfg = Path("feeds/luci/modules/luci-base/root/etc/config/luci")
+          luci_cfg.write_text(luci_cfg.read_text(encoding="utf-8").replace("option mediaurlbase /luci-static/bootstrap", "option mediaurlbase /luci-static/maofan"), encoding="utf-8")
           PYLUCI
-          rm -f bin/packages/*/luci/luci-light*.apk bin/packages/*/luci/luci_*.apk
-          rm -rf build_dir/target-*/luci-light*
+          rm -f bin/packages/*/luci/luci-light*.apk bin/packages/*/luci/luci_*.apk bin/packages/*/luci/luci-base*.apk
+          rm -rf build_dir/target-*/luci-light* build_dir/target-*/luci-base*
 
           ./scripts/feeds update -i luci
           ./scripts/feeds install -a
@@ -229,12 +266,18 @@ jobs:
           CONFIG_DEVEL=y
           CONFIG_CCACHE=y
 
-          # Theme & storage/NAS/sharing LuCI apps (Argon-only; Design/Bootstrap/WinBox/FileTransfer/VSFTPD removed)
-          CONFIG_PACKAGE_luci-theme-argon=y
-          CONFIG_PACKAGE_luci-app-argon-config=y
-          CONFIG_PACKAGE_luci-i18n-argon-config-zh-cn=y
+          # Theme & dashboard (MaoFan-only; Argon/Design/Bootstrap/WinBox removed)
+          CONFIG_PACKAGE_luci-theme-maofan=y
+          CONFIG_PACKAGE_luci-app-maofan=y
+          CONFIG_PACKAGE_maofan-data=y
+          CONFIG_PACKAGE_maofan-stun=y
+          # CONFIG_PACKAGE_luci-theme-argon is not set
+          # CONFIG_PACKAGE_luci-app-argon-config is not set
+          # CONFIG_PACKAGE_luci-i18n-argon-config-zh-cn is not set
           # CONFIG_PACKAGE_luci-theme-bootstrap is not set
           # CONFIG_PACKAGE_luci-theme-design is not set
+
+          # Storage / NAS / sharing LuCI apps (FileTransfer & VSFTPD removed)
           CONFIG_PACKAGE_luci-app-diskman=y
           CONFIG_PACKAGE_luci-i18n-diskman-zh-cn=y
           CONFIG_PACKAGE_luci-app-samba4=y
@@ -245,7 +288,20 @@ jobs:
           CONFIG_PACKAGE_luci-lib-ipkg=y
           CONFIG_PACKAGE_luci-ssl-openssl=y
 
-          # ZWRT built-in & router LuCI apps (OpenVPN Server, DDNS, Vlmcsd, fwupdate, FlowProxy, Lumen, IPTV, WireGuard LuCI removed)
+          # Router LuCI apps (PON UI, FTTR, Mesh, Usteer, IPTV, FlowProxy, Lumen, WireGuard UI, OpenVPN, DDNS, Vlmcsd, fwupdate removed)
+          # CONFIG_PACKAGE_luci-app-zte-pon is not set
+          # CONFIG_PACKAGE_luci-i18n-zte-pon-zh-cn is not set
+          # CONFIG_PACKAGE_zte-fttrd is not set
+          # CONFIG_PACKAGE_luci-app-zte-fttr is not set
+          # CONFIG_PACKAGE_zmeshd is not set
+          # CONFIG_PACKAGE_zmeshd-ir is not set
+          # CONFIG_PACKAGE_zmesh-agent is not set
+          # CONFIG_PACKAGE_zmesh-ctl is not set
+          # CONFIG_PACKAGE_luci-app-zmesh is not set
+          # CONFIG_PACKAGE_luci-i18n-zmesh-zh-cn is not set
+          # CONFIG_PACKAGE_usteer is not set
+          # CONFIG_PACKAGE_luci-app-usteer is not set
+          # CONFIG_PACKAGE_luci-i18n-usteer-zh-cn is not set
           # CONFIG_PACKAGE_luci-app-zte-iptv is not set
           # CONFIG_PACKAGE_luci-i18n-zte-iptv-zh-cn is not set
           # CONFIG_PACKAGE_zte-iptv-msd is not set
@@ -261,8 +317,6 @@ jobs:
           CONFIG_PACKAGE_luci-i18n-upnp-zh-cn=y
           CONFIG_PACKAGE_luci-app-wol=y
           CONFIG_PACKAGE_luci-i18n-wol-zh-cn=y
-          CONFIG_PACKAGE_luci-app-usteer=y
-          CONFIG_PACKAGE_luci-i18n-usteer-zh-cn=y
           CONFIG_PACKAGE_luci-app-zte-audit=y
           # CONFIG_PACKAGE_luci-app-lumen is not set
           # CONFIG_PACKAGE_luci-proto-wireguard is not set
@@ -356,13 +410,19 @@ jobs:
       - name: Build Stage 3 - Lite edition (FTTR slave)
         run: |
           cd zwrt
-          # Restore default theme, target Config.in & zte.mk definitions before building Lite
+          # Restore default theme, target Config.in, board & base-files definitions before building Lite
+          rm -rf package/luci-theme-maofan package/luci-app-maofan package/maofan-data package/maofan-stun
           [ -f target/linux/zte/image/pon-onus.mk.orig ] && mv -f target/linux/zte/image/pon-onus.mk.orig target/linux/zte/image/pon-onus.mk
           [ -f target/linux/zte/image/Config.in.orig ] && mv -f target/linux/zte/image/Config.in.orig target/linux/zte/image/Config.in
+          [ -f target/linux/zte/image/boards/community/zte_g7615av5.mk.orig ] && mv -f target/linux/zte/image/boards/community/zte_g7615av5.mk.orig target/linux/zte/image/boards/community/zte_g7615av5.mk
           [ -f package/kernel/linux/modules/zte.mk.orig ] && mv -f package/kernel/linux/modules/zte.mk.orig package/kernel/linux/modules/zte.mk
-          rm -f bin/targets/zte/zx279133/packages/kmod-zte-npu-[0-9]*.apk
-          rm -rf build_dir/target-*/linux-zte_zx279133/packages/ipkg-*/kmod-zte-npu build_dir/target-*/linux-zte_zx279133/packages/apk-*/kmod-zte-npu build_dir/target-*/linux-zte_zx279133/packages/.pkgdir/kmod-zte-npu build_dir/target-*/linux-zte_zx279133/packages/.pkgdir/kmod-zte-npu.installed
+          [ -f package/base-files/files/bin/config_generate.orig ] && mv -f package/base-files/files/bin/config_generate.orig package/base-files/files/bin/config_generate
+          [ -f package/zte/zte-pon-tools/files/99-zte-onu-network.orig ] && mv -f package/zte/zte-pon-tools/files/99-zte-onu-network.orig package/zte/zte-pon-tools/files/99-zte-onu-network
+          [ -f package/zte/zte-pon-tools/files/pon.config.orig ] && mv -f package/zte/zte-pon-tools/files/pon.config.orig package/zte/zte-pon-tools/files/pon.config
           [ -f feeds/luci/collections/luci-light/Makefile.orig ] && mv -f feeds/luci/collections/luci-light/Makefile.orig feeds/luci/collections/luci-light/Makefile
+          [ -f feeds/luci/modules/luci-base/root/etc/config/luci.orig ] && mv -f feeds/luci/modules/luci-base/root/etc/config/luci.orig feeds/luci/modules/luci-base/root/etc/config/luci
+          rm -f bin/targets/zte/zx279133/packages/kmod-zte-npu-[0-9]*.apk bin/targets/zte/zx279133/packages/base-files*.apk bin/packages/*/base/zte-pon-tools*.apk bin/packages/*/luci/luci-base*.apk
+          rm -rf build_dir/target-*/linux-zte_zx279133/packages/ipkg-*/kmod-zte-npu build_dir/target-*/linux-zte_zx279133/packages/apk-*/kmod-zte-npu build_dir/target-*/linux-zte_zx279133/packages/.pkgdir/kmod-zte-npu build_dir/target-*/linux-zte_zx279133/packages/.pkgdir/kmod-zte-npu.installed build_dir/target-*/linux-zte_zx279133/base-files* build_dir/target-*/zte-pon-tools* build_dir/target-*/luci-base*
           rm -f tmp/.targetinfo tmp/.config-target.in bin/packages/*/luci/luci-light*.apk bin/packages/*/luci/luci_*.apk
           rm -rf build_dir/target-*/luci-light*
           cp feeds.conf.orig feeds.conf.default
@@ -424,7 +484,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          TAG="v$(date -u +%Y.%m.%d)-${UPSTREAM_SHA}-full"
+          TAG="v$(date -u +%Y.%m.%d)-${UPSTREAM_SHA}-wan"
           NOTES=$(cat <<EOF
           ## ZWRT for ZTE ZXHN G7615AV5 (${TAG})
 
@@ -444,7 +504,7 @@ jobs:
           else
             gh release create "${TAG}" release_assets/* \
               --target "${GITHUB_SHA}" \
-              --title "ZWRT G7615AV5 ${TAG} (Full USB-Net + Lite)" \
+              --title "ZWRT G7615AV5 ${TAG} (WAN 纯路由版 / MaoFan 主题)" \
               --notes "${NOTES}"
           fi
 
@@ -469,7 +529,7 @@ jobs:
           if git diff --cached --quiet; then
             echo "No firmware changes to commit."
           else
-            git commit -m "chore(firmware): auto-update Full & Lite from vhu231/ZWRT-Mod@${UPSTREAM_SHA} [skip ci]"
+            git commit -m "chore(firmware): auto-update WAN firmware from vhu231/ZWRT-Mod@${UPSTREAM_SHA} [skip ci]"
             git pull --rebase origin "${GITHUB_REF_NAME}"
             git push origin "HEAD:${GITHUB_REF_NAME}"
           fi
