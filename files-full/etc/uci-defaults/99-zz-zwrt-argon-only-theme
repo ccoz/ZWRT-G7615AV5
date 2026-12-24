@@ -1,0 +1,16 @@
+#!/bin/sh
+# Ensure Argon is the active LuCI theme and clean up removed themes (Design/Bootstrap/WinBox)
+# so both fresh installs and keep-config sysupgrades never point mediaurlbase at a missing theme.
+
+uci -q delete luci.themes.Bootstrap
+uci -q delete luci.themes.Design
+uci -q delete luci.themes.WinBox
+uci set luci.themes.Argon='/luci-static/argon'
+
+current="$(uci -q get luci.main.mediaurlbase)"
+if [ -z "$current" ] || [ ! -d "/www${current}" ]; then
+	uci set luci.main.mediaurlbase='/luci-static/argon'
+fi
+
+uci commit luci
+exit 0

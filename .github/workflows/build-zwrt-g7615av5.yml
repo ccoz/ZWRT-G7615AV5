@@ -3,6 +3,11 @@ name: Build ZWRT G7615AV5 (Full + Lite)
 on:
   workflow_dispatch:
     inputs:
+      zwrt_ref:
+        description: 'vhu231/ZWRT-Mod branch, tag, or commit SHA (e.g. v2026.12.22-689ef5ed57 or next)'
+        required: false
+        default: 'v2026.12.22-689ef5ed57'
+        type: string
       publish_release:
         description: 'Publish GitHub Release with built firmware & tools'
         required: false
@@ -18,7 +23,7 @@ permissions:
   contents: write
 
 concurrency:
-  group: build-zwrt-g7615av5
+  group: build-zwrt-g7615av5-${{ github.ref_name }}
   cancel-in-progress: true
 
 jobs:
@@ -62,15 +67,26 @@ jobs:
           done
           sudo apt-get install -y "${AVAIL[@]}"
 
-      - name: Clone vhu231/ZWRT-Mod (next)
+      - name: Clone vhu231/ZWRT-Mod
         run: |
-          git clone --depth 1 -b next https://github.com/vhu231/ZWRT-Mod.git zwrt
+          REF="${{ inputs.zwrt_ref || 'next' }}"
+          if git clone --depth 1 -b "$REF" https://github.com/vhu231/ZWRT-Mod.git zwrt 2>/dev/null; then
+            echo "Cloned vhu231/ZWRT-Mod@${REF}"
+          else
+            rm -rf zwrt
+            git init zwrt
+            git -C zwrt remote add origin https://github.com/vhu231/ZWRT-Mod.git
+            git -C zwrt fetch --depth 1 origin "$REF"
+            git -C zwrt checkout --detach FETCH_HEAD
+            echo "Checked out vhu231/ZWRT-Mod@${REF}"
+          fi
           cd zwrt
           SHORT_SHA=$(git rev-parse --short=10 HEAD)
           COMMIT_MSG=$(git log -1 --pretty=%s)
+          echo "ZWRT_REF=${REF}" >> "$GITHUB_ENV"
           echo "UPSTREAM_SHA=${SHORT_SHA}" >> "$GITHUB_ENV"
           echo "UPSTREAM_MSG=${COMMIT_MSG}" >> "$GITHUB_ENV"
-          echo "Cloned vhu231/ZWRT-Mod@next (${SHORT_SHA}): ${COMMIT_MSG}"
+          echo "Resolved vhu231/ZWRT-Mod@${REF} (${SHORT_SHA}): ${COMMIT_MSG}"
 
       - name: Restore dl/ source downloads
         id: cache-dl
@@ -156,22 +172,34 @@ jobs:
           p.write_text(s)
           PY
 
-          # Bundle luci-theme-winbox (+ ZWRT/LEDE addons) without setting it as default theme
+          # Stage custom rootfs overlay (files/ + files-full/: tuning, Argon-only theme, FTTR master)
           rm -rf package/luci-theme-winbox
-          git clone --depth 1 https://github.com/LianZiZhou/luci-theme-winbox.git package/luci-theme-winbox
-          rm -rf package/luci-theme-winbox/.git package/luci-theme-winbox/screenshots package/luci-theme-winbox/.re
-          cat > package/luci-theme-winbox/root/etc/uci-defaults/30_luci-theme-winbox <<'WBEOF'
-          #!/bin/sh
-          if [ "$(uci -q get luci.themes.WinBox)" != "/luci-static/winbox" ]; then
-          	uci set luci.themes.WinBox=/luci-static/winbox
-          	uci commit luci
-          fi
-          exit 0
-          WBEOF
-          chmod 0755 package/luci-theme-winbox/root/etc/uci-defaults/30_luci-theme-winbox
-
-          # Stage custom rootfs overlay (files/ + files-full/: tuning, FTTR master on by default)
           (export BUILD_DIR="$PWD"; . ../toolkit/scripts/wsl_build_common.sh; zwrt_stage_overlay files files-full)
+          rm -rf files/www/luci-static/resources/winbox
+
+          # Switch board & luci-light default theme to Argon, drop forced luci-proto-wireguard, and default NPU USB WAN to direct egress (saving originals for Stage 3 Lite)
+          cp target/linux/zte/image/pon-onus.mk target/linux/zte/image/pon-onus.mk.orig
+          cp target/linux/zte/image/Config.in target/linux/zte/image/Config.in.orig
+          cp package/kernel/linux/modules/zte.mk package/kernel/linux/modules/zte.mk.orig
+          python3 - <<'PYTHEME'
+          from pathlib import Path
+          pon_mk = Path("target/linux/zte/image/pon-onus.mk")
+          pon_mk.write_text(pon_mk.read_text(encoding="utf-8").replace("luci-theme-bootstrap luci-theme-design", "luci-theme-argon"), encoding="utf-8")
+          cfg_in = Path("target/linux/zte/image/Config.in")
+          c = cfg_in.read_text(encoding="utf-8")
+          c2 = "\n".join(line for line in c.splitlines() if "select PACKAGE_luci-proto-wireguard" not in line) + "\n"
+          cfg_in.write_text(c2, encoding="utf-8")
+          zte_mk = Path("package/kernel/linux/modules/zte.mk")
+          z = zte_mk.read_text(encoding="utf-8")
+          old_mp = "MODPARAMS.npu:=vlan_offload=$(if $(CONFIG_ZTE_NPU_VLAN_OFFLOAD),1,0)"
+          new_mp = "MODPARAMS.npu:=vlan_offload=$(if $(CONFIG_ZTE_NPU_VLAN_OFFLOAD),1,0) usb_wan_egress=direct"
+          if new_mp not in z:
+              if old_mp not in z:
+                  raise SystemExit(f"Could not find MODPARAMS.npu in {zte_mk}")
+              zte_mk.write_text(z.replace(old_mp, new_mp, 1), encoding="utf-8")
+          PYTHEME
+          rm -f tmp/.targetinfo tmp/.config-target.in bin/targets/zte/zx279133/packages/kmod-zte-npu-[0-9]*.apk
+          rm -rf build_dir/target-*/linux-zte_zx279133/packages/ipkg-*/kmod-zte-npu build_dir/target-*/linux-zte_zx279133/packages/apk-*/kmod-zte-npu build_dir/target-*/linux-zte_zx279133/packages/.pkgdir/kmod-zte-npu build_dir/target-*/linux-zte_zx279133/packages/.pkgdir/kmod-zte-npu.installed
 
           cp feeds.conf.orig feeds.conf.default
           cat >> feeds.conf.default <<'EOF'
@@ -180,15 +208,16 @@ jobs:
 
           ./scripts/feeds update -a
 
-          # Upgrade luci-app-openvpn-server to 3.0.1-r4 (LuCI 25.12 JS, APK-compatible, non-blocking PKI)
-          rm -rf /tmp/lede_luci_ovpn feeds/luci/applications/luci-app-openvpn-server
-          git clone --depth 1 --no-checkout --filter=blob:none --sparse -b openwrt-25.12 https://github.com/coolsnowwolf/luci.git /tmp/lede_luci_ovpn
-          git -C /tmp/lede_luci_ovpn sparse-checkout set applications/luci-app-openvpn-server
-          git -C /tmp/lede_luci_ovpn checkout -q
-          cp -a /tmp/lede_luci_ovpn/applications/luci-app-openvpn-server feeds/luci/applications/luci-app-openvpn-server
-          chmod -R a+rX,go-w feeds/luci/applications/luci-app-openvpn-server
-          ./scripts/feeds update -i luci
+          cp feeds/luci/collections/luci-light/Makefile feeds/luci/collections/luci-light/Makefile.orig
+          python3 - <<'PYLUCI'
+          from pathlib import Path
+          light_mk = Path("feeds/luci/collections/luci-light/Makefile")
+          light_mk.write_text(light_mk.read_text(encoding="utf-8").replace("+luci-theme-bootstrap", "+luci-theme-argon"), encoding="utf-8")
+          PYLUCI
+          rm -f bin/packages/*/luci/luci-light*.apk bin/packages/*/luci/luci_*.apk
+          rm -rf build_dir/target-*/luci-light*
 
+          ./scripts/feeds update -i luci
           ./scripts/feeds install -a
 
           cat > .config <<'EOF'
@@ -200,40 +229,34 @@ jobs:
           CONFIG_DEVEL=y
           CONFIG_CCACHE=y
 
-          # Theme & storage/NAS/sharing LuCI apps (no iStore; WinBox bundled as non-default theme)
+          # Theme & storage/NAS/sharing LuCI apps (Argon-only; Design/Bootstrap/WinBox/FileTransfer/VSFTPD removed)
           CONFIG_PACKAGE_luci-theme-argon=y
           CONFIG_PACKAGE_luci-app-argon-config=y
           CONFIG_PACKAGE_luci-i18n-argon-config-zh-cn=y
-          CONFIG_PACKAGE_luci-theme-winbox=y
-          CONFIG_PACKAGE_luci-theme-winbox-legacy=y
-          CONFIG_PACKAGE_luci-theme-winbox-addon-zwrt=y
-          CONFIG_PACKAGE_luci-theme-winbox-addon-lede=y
+          # CONFIG_PACKAGE_luci-theme-bootstrap is not set
+          # CONFIG_PACKAGE_luci-theme-design is not set
           CONFIG_PACKAGE_luci-app-diskman=y
           CONFIG_PACKAGE_luci-i18n-diskman-zh-cn=y
-          CONFIG_PACKAGE_luci-app-filetransfer=y
-          CONFIG_PACKAGE_luci-i18n-filetransfer-zh-cn=y
           CONFIG_PACKAGE_luci-app-samba4=y
           CONFIG_PACKAGE_luci-i18n-samba4-zh-cn=y
           CONFIG_PACKAGE_luci-app-cifs-mount=y
           CONFIG_PACKAGE_luci-i18n-cifs-mount-zh-cn=y
-          CONFIG_PACKAGE_luci-app-vsftpd=y
-          CONFIG_PACKAGE_luci-i18n-vsftpd-zh-cn=y
-          CONFIG_PACKAGE_vsftpd=y
           CONFIG_PACKAGE_luci-compat=y
           CONFIG_PACKAGE_luci-lib-ipkg=y
           CONFIG_PACKAGE_luci-ssl-openssl=y
 
-          # ZWRT built-in, router, VPN & utility LuCI apps
-          CONFIG_PACKAGE_luci-app-zte-iptv=y
-          CONFIG_PACKAGE_luci-i18n-zte-iptv-zh-cn=y
+          # ZWRT built-in & router LuCI apps (OpenVPN Server, DDNS, Vlmcsd, fwupdate, FlowProxy, Lumen, IPTV, WireGuard LuCI removed)
+          # CONFIG_PACKAGE_luci-app-zte-iptv is not set
+          # CONFIG_PACKAGE_luci-i18n-zte-iptv-zh-cn is not set
+          # CONFIG_PACKAGE_zte-iptv-msd is not set
+          # CONFIG_PACKAGE_zte-iptv-omcproxy is not set
           CONFIG_PACKAGE_luci-app-prism=y
-          CONFIG_PACKAGE_luci-app-flowproxy=y
-          CONFIG_PACKAGE_luci-app-fwupdate=y
+          # CONFIG_PACKAGE_luci-app-flowproxy is not set
+          # CONFIG_PACKAGE_luci-i18n-flowproxy-zh-cn is not set
+          # CONFIG_PACKAGE_luci-app-fwupdate is not set
+          # CONFIG_PACKAGE_fwupdate is not set
           CONFIG_PACKAGE_luci-app-ttyd=y
           CONFIG_PACKAGE_luci-i18n-ttyd-zh-cn=y
-          CONFIG_PACKAGE_luci-app-ddns=y
-          CONFIG_PACKAGE_luci-i18n-ddns-zh-cn=y
-          CONFIG_PACKAGE_ddns-scripts-services=y
           CONFIG_PACKAGE_luci-app-upnp=y
           CONFIG_PACKAGE_luci-i18n-upnp-zh-cn=y
           CONFIG_PACKAGE_luci-app-wol=y
@@ -241,22 +264,14 @@ jobs:
           CONFIG_PACKAGE_luci-app-usteer=y
           CONFIG_PACKAGE_luci-i18n-usteer-zh-cn=y
           CONFIG_PACKAGE_luci-app-zte-audit=y
-          CONFIG_PACKAGE_luci-app-lumen=y
+          # CONFIG_PACKAGE_luci-app-lumen is not set
+          # CONFIG_PACKAGE_luci-proto-wireguard is not set
           # Disabled on ZX279133: manual CPU frequency overrides can trigger bootloops (see #8)
           # CONFIG_PACKAGE_cpufreq is not set
           # CONFIG_PACKAGE_luci-app-cpufreq is not set
           # CONFIG_PACKAGE_luci-i18n-cpufreq-zh-cn is not set
           CONFIG_PACKAGE_luci-app-ramfree=y
           CONFIG_PACKAGE_luci-i18n-ramfree-zh-cn=y
-          CONFIG_PACKAGE_luci-app-vlmcsd=y
-          CONFIG_PACKAGE_luci-i18n-vlmcsd-zh-cn=y
-          CONFIG_PACKAGE_vlmcsd=y
-          # OpenVPN Server (NOTE: do NOT select kmod-tun or ovpn-backports DCO; ZWRT kmod-npu-tun PROVIDES kmod-tun with NPU XDP acceleration, and out-of-tree ovpn-backports breaks on Linux 7.3.9)
-          CONFIG_PACKAGE_luci-app-openvpn-server=y
-          CONFIG_PACKAGE_luci-i18n-openvpn-server-zh-cn=y
-          CONFIG_PACKAGE_openvpn-openssl=y
-          # CONFIG_OPENVPN_openssl_ENABLE_DCO is not set
-          CONFIG_PACKAGE_openvpn-easy-rsa=y
           CONFIG_PACKAGE_kmod-crypto-chacha20poly1305=y
 
           # Memory & diagnostics
@@ -279,6 +294,35 @@ jobs:
           CONFIG_PACKAGE_ntfs3-mount=y
           CONFIG_PACKAGE_automount=y
           CONFIG_PACKAGE_autosamba=y
+
+          # USB networking (4G/5G dongles, phone USB tethering, USB Ethernet)
+          CONFIG_PACKAGE_kmod-usb-net=y
+          CONFIG_PACKAGE_kmod-usb-net-rndis=y
+          CONFIG_PACKAGE_kmod-usb-net-cdc-ether=y
+          CONFIG_PACKAGE_kmod-usb-net-cdc-ncm=y
+          CONFIG_PACKAGE_kmod-usb-net-huawei-cdc-ncm=y
+          CONFIG_PACKAGE_kmod-usb-net-cdc-mbim=y
+          CONFIG_PACKAGE_kmod-usb-net-qmi-wwan=y
+          CONFIG_PACKAGE_kmod-usb-net-cdc-eem=y
+          CONFIG_PACKAGE_kmod-usb-net-cdc-subset=y
+          CONFIG_PACKAGE_kmod-usb-net-rtl8152=y
+          CONFIG_PACKAGE_kmod-usb-net-asix=y
+          CONFIG_PACKAGE_kmod-usb-net-asix-ax88179=y
+          CONFIG_PACKAGE_kmod-usb-net-aqc111=y
+          CONFIG_PACKAGE_kmod-usb-net-ipheth=y
+          CONFIG_PACKAGE_usbmuxd=y
+          CONFIG_PACKAGE_usb-modeswitch=y
+          CONFIG_PACKAGE_kmod-usb-serial=y
+          CONFIG_PACKAGE_kmod-usb-serial-option=y
+          CONFIG_PACKAGE_kmod-usb-serial-wwan=y
+          CONFIG_PACKAGE_kmod-usb-acm=y
+          CONFIG_PACKAGE_uqmi=y
+          CONFIG_PACKAGE_luci-proto-qmi=y
+          CONFIG_PACKAGE_umbim=y
+          CONFIG_PACKAGE_luci-proto-mbim=y
+          CONFIG_PACKAGE_comgt-ncm=y
+          CONFIG_PACKAGE_luci-proto-ncm=y
+          CONFIG_PACKAGE_usbutils=y
 
           # CLI utilities
           CONFIG_PACKAGE_bash=y
@@ -303,10 +347,26 @@ jobs:
           cp -v bin/targets/zte/zx279133/*g7615av5*squashfs-sysupgrade.bin ../release_assets/zwrt-g7615av5-full-squashfs-sysupgrade.bin
           cp -v bin/targets/zte/zx279133/*g7615av5*.manifest ../release_assets/zwrt-g7615av5-full.manifest
 
+      - name: Verify Full firmware (USB NIC drivers, BootWeb & permissions)
+        run: |
+          bash toolkit/scripts/verify_full_firmware.sh \
+            release_assets/zwrt-g7615av5-full-squashfs-sysupgrade.bin \
+            release_assets/zwrt-g7615av5-full.manifest
+
       - name: Build Stage 3 - Lite edition (FTTR slave)
         run: |
           cd zwrt
+          # Restore default theme, target Config.in & zte.mk definitions before building Lite
+          [ -f target/linux/zte/image/pon-onus.mk.orig ] && mv -f target/linux/zte/image/pon-onus.mk.orig target/linux/zte/image/pon-onus.mk
+          [ -f target/linux/zte/image/Config.in.orig ] && mv -f target/linux/zte/image/Config.in.orig target/linux/zte/image/Config.in
+          [ -f package/kernel/linux/modules/zte.mk.orig ] && mv -f package/kernel/linux/modules/zte.mk.orig package/kernel/linux/modules/zte.mk
+          rm -f bin/targets/zte/zx279133/packages/kmod-zte-npu-[0-9]*.apk
+          rm -rf build_dir/target-*/linux-zte_zx279133/packages/ipkg-*/kmod-zte-npu build_dir/target-*/linux-zte_zx279133/packages/apk-*/kmod-zte-npu build_dir/target-*/linux-zte_zx279133/packages/.pkgdir/kmod-zte-npu build_dir/target-*/linux-zte_zx279133/packages/.pkgdir/kmod-zte-npu.installed
+          [ -f feeds/luci/collections/luci-light/Makefile.orig ] && mv -f feeds/luci/collections/luci-light/Makefile.orig feeds/luci/collections/luci-light/Makefile
+          rm -f tmp/.targetinfo tmp/.config-target.in bin/packages/*/luci/luci-light*.apk bin/packages/*/luci/luci_*.apk
+          rm -rf build_dir/target-*/luci-light*
           cp feeds.conf.orig feeds.conf.default
+          ./scripts/feeds update -i luci
           # Same recipe as a local build; sourcing the script only defines build_lite
           (export BUILD_DIR="$PWD"; . ../toolkit/scripts/wsl_build_g7615av5_lite.sh; build_lite)
           cp -v bin/targets/zte/zx279133/*g7615av5*squashfs-sysupgrade.bin ../release_assets/zwrt-g7615av5-lite-squashfs-sysupgrade.bin
@@ -347,6 +407,7 @@ jobs:
           cp -v "toolkit/tools/ZTE-BootWeb刷机工具.exe" release_assets/ZTE-BootWeb-flasher-windows.exe
           cd release_assets
           sha256sum * > SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
           ls -lh
           cat SHA256SUMS.txt
 
@@ -363,15 +424,15 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          TAG="v$(date -u +%Y.%m.%d)-${UPSTREAM_SHA}"
+          TAG="v$(date -u +%Y.%m.%d)-${UPSTREAM_SHA}-full"
           NOTES=$(cat <<EOF
           ## ZWRT for ZTE ZXHN G7615AV5 (${TAG})
 
-          - **源码**：\`vhu231/ZWRT-Mod@next\`（fxfall/ZWRT 的修改版）(\`${UPSTREAM_SHA}\`: ${UPSTREAM_MSG})
-          - **构建模式**：高大全版（主光猫，不含 iStore，1 MiB SquashFS XZ 块压缩）+ Lite 版（从光猫）+ 阶段 1 过渡 \`initramfs.itb\`
+          - **源码**：\`vhu231/ZWRT-Mod@${ZWRT_REF}\`（fxfall/ZWRT 的修改版）(\`${UPSTREAM_SHA}\`: ${UPSTREAM_MSG})
+          - **构建模式**：高大全 USB-Net 增强版（主光猫，不含 iStore，1 MiB SquashFS XZ 块压缩，已内置完整 USB 网卡/随身 WiFi/手机 USB 共享驱动并通过自动校验）+ Lite 版（从光猫）+ 阶段 1 过渡 \`initramfs.itb\`
 
           ### 资产清单
-          - \`zwrt-g7615av5-full-squashfs-sysupgrade.bin\` — **高大全版**（含 Design/Argon/WinBox 多主题、IPTV、Prism、FlowProxy、Diskman、Samba4、CIFS、VSFTPD、FileTransfer、TTYD、DDNS、UPnP、WOL、usteer、一键释放内存、Vlmcsd KMS、OpenVPN Server、NPU 行为审计、Lumen、USB 自动挂载与共享、ZRAM lzo-rle、br-lan 组播 raw_prerouting NOTRACK 优化、内置 \`zte-boot\` 与 BootWeb 统一 185 MiB UBI 在线 \`sysupgrade\` 支持；不含 iStore 与高危 CPU 调频插件）
+          - \`zwrt-g7615av5-full-squashfs-sysupgrade.bin\` — **高大全 USB-Net 增强版**（保留原版全部特性 + 内置 \`rndis_host\`/\`cdc_ether\`/\`cdc_ncm\`/\`huawei_cdc_ncm\`/\`cdc_mbim\`/\`qmi_wwan\`/\`cdc_eem\`/\`cdc_subset\`/\`r8152\`/\`asix\`/\`ax88179_178a\`/\`aqc111\`/\`ipheth\` + \`usbmuxd\`/\`usb-modeswitch\`/\`uqmi\`/\`umbim\`/\`comgt-ncm\` + LuCI 协议界面 + \`usbutils\`，与 \`zx279133-wan-ports\` NPU USB WAN 硬件加速对齐）
           - \`zwrt-g7615av5-lite-squashfs-sysupgrade.bin\` — **Lite 版（从光猫）**：默认是普通路由（192.168.1.1），PON 口接到 ZWRT 主光猫的 FTTR 口后自动变成 AP
           - \`bootweb-g7615av5.uImage\` / \`zx_bootweb_ctl\` / \`ZTE-BootWeb-flasher-windows.exe\` — **ZTE-BootWeb 网页版 U-Boot 免拆恢复台与 Windows 刷机工具**（安装于空闲 \`mtd6\` \`middle\`，只读保留原厂 \`kernel1\`）
           - \`zwrt-g7615av5-transit-initramfs.itb\` — 传统两阶段模式过渡内存镜像
@@ -382,7 +443,8 @@ jobs:
             gh release upload "${TAG}" release_assets/* --clobber
           else
             gh release create "${TAG}" release_assets/* \
-              --title "ZWRT G7615AV5 ${TAG} (Full + Lite)" \
+              --target "${GITHUB_SHA}" \
+              --title "ZWRT G7615AV5 ${TAG} (Full USB-Net + Lite)" \
               --notes "${NOTES}"
           fi
 
@@ -408,6 +470,6 @@ jobs:
             echo "No firmware changes to commit."
           else
             git commit -m "chore(firmware): auto-update Full & Lite from vhu231/ZWRT-Mod@${UPSTREAM_SHA} [skip ci]"
-            git pull --rebase origin main
-            git push origin HEAD:main
+            git pull --rebase origin "${GITHUB_REF_NAME}"
+            git push origin "HEAD:${GITHUB_REF_NAME}"
           fi

@@ -1,6 +1,8 @@
 # ZWRT-G7615AV5 — ZTE ZXHN G7615AV5 免拆一键备份、ZTE-BootWeb 恢复台与 ZWRT 刷机工具包
 
-基于 [fxfall/ZWRT](https://github.com/fxfall/ZWRT)（ImmortalWrt `25.12-SNAPSHOT` + **Linux 7.3.9** + **ZFP V4.0 全栈硬件加速**），面向 **中国移动 ZTE ZXHN G7615AV5（FTTR 主网关，vid=104，256 MiB SPI-NAND）** 打造的**免拆机纯 Telnet 自动化全分区备份与刷机套件**（另附实验性的 `ZTE-BootWeb` 网页版 U-Boot 恢复台），统一内置 **高大全版（Full，无 iStore）** 预编译固件与全套免拆工具。
+> 🔌 **本 Fork（[`ccoz/ZWRT-G7615AV5`](https://github.com/ccoz/ZWRT-G7615AV5)）USB 网卡增强版说明**：基于上游 [`vhu231/ZWRT-G7615AV5`](https://github.com/vhu231/ZWRT-G7615AV5) 与 [`vhu231/ZWRT-Mod`](https://github.com/vhu231/ZWRT-Mod)，在 **Full 版**中额外内置完整 **USB 网卡 / USB 随身 WiFi / 手机 USB 网络共享驱动**（`rndis_host`、`cdc_ether`、`cdc_ncm`、`huawei_cdc_ncm`、`cdc_mbim`、`qmi_wwan`、`cdc_eem`、`cdc_subset`、`r8152`、`asix`、`ax88179_178a`、`aqc111`、`ipheth` + `usbmuxd`、`usb-modeswitch`、`uqmi`/`umbim`/`comgt-ncm` + LuCI 协议页、`usbutils`），与 `zx279133-wan-ports` NPU USB WAN 硬件卸载列表 100% 对齐。后续可在 GitHub **Actions → `Build ZWRT G7615AV5 (Full + Lite)` → Run workflow** 中填写 `zwrt_ref`（如 `v2026.12.22-689ef5ed57` 或 `next`）一键云端编译、自动运行 `scripts/verify_full_firmware.sh` 校验并发布 Release。
+
+基于 [fxfall/ZWRT](https://github.com/fxfall/ZWRT)（ImmortalWrt `25.12-SNAPSHOT` + **Linux 7.3.10** + **ZFP V4.0 全栈硬件加速**），面向 **中国移动 ZTE ZXHN G7615AV5（FTTR 主网关，vid=104，256 MiB SPI-NAND）** 打造的**免拆机纯 Telnet 自动化全分区备份与刷机套件**（另附实验性的 `ZTE-BootWeb` 网页版 U-Boot 恢复台），统一内置 **高大全版（Full，无 iStore）** 预编译固件与全套免拆工具。
 
 > 📦 **固件更新位置**：今后的新固件在 **[ZWRT-Mod 的 Releases](https://github.com/vhu231/ZWRT-Mod/releases)** 发布，并同步到本仓库的 [Releases](https://github.com/vhu231/ZWRT-G7615AV5/releases) 和 [`firmware/`](firmware) 目录。ZWRT-Mod 里还没有 G7615AV5 的固件时，请继续使用本仓库的最新版本。
 

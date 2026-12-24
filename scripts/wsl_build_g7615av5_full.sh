@@ -14,71 +14,64 @@ build_full() {
   cd "$BUILD_DIR"
 
   zwrt_patch_tree
-
-  echo "[*] Installing luci-theme-winbox package (registered in LuCI, NOT set as default theme)"
-  local wb_src="${WINBOX_SRC:-}"
-  if [ -z "$wb_src" ]; then
-    for cand in "$REPO_DIR/../luci-theme-winbox" "${ZWRT_SRC:+$ZWRT_SRC/../luci-theme-winbox}"; do
-      if [ -n "$cand" ] && [ -f "$cand/Makefile" ]; then
-        wb_src="$cand"
-        break
-      fi
-    done
-  fi
   rm -rf "$BUILD_DIR/package/luci-theme-winbox"
-  mkdir -p "$BUILD_DIR/package/luci-theme-winbox"
-  if [ -n "$wb_src" ] && [ -f "$wb_src/Makefile" ]; then
-    echo "[*] Syncing local luci-theme-winbox from $wb_src"
-    rsync -a --chmod=go-w \
-      --exclude="/.git/" --exclude="/.github/" --exclude="/.re/" \
-      --exclude="/dist/" --exclude="/docs/" --exclude="/screenshots/" --exclude="/tools/" \
-      "${wb_src%/}/" "$BUILD_DIR/package/luci-theme-winbox/"
-  else
-    echo "[*] Cloning luci-theme-winbox from $WINBOX_REPO"
-    git clone --depth 1 "$WINBOX_REPO" "$BUILD_DIR/package/luci-theme-winbox"
-    rm -rf "$BUILD_DIR/package/luci-theme-winbox/.git" "$BUILD_DIR/package/luci-theme-winbox/screenshots" "$BUILD_DIR/package/luci-theme-winbox/.re"
-  fi
-  # Keep WinBox available as an optional theme without hijacking luci.main.mediaurlbase
-  cat > "$BUILD_DIR/package/luci-theme-winbox/root/etc/uci-defaults/30_luci-theme-winbox" <<'WBEOF'
-#!/bin/sh
 
-if [ "$(uci -q get luci.themes.WinBox)" != "/luci-static/winbox" ]; then
-	uci set luci.themes.WinBox=/luci-static/winbox
-	uci commit luci
-fi
-
-exit 0
-WBEOF
-  find "$BUILD_DIR/package/luci-theme-winbox" -type d -exec chmod 0755 {} +
-  find "$BUILD_DIR/package/luci-theme-winbox" -type f -exec chmod 0644 {} +
-  find "$BUILD_DIR/package/luci-theme-winbox" -path "*/etc/uci-defaults/*" -type f -exec chmod 0755 {} +
-
-  echo "[*] Staging custom rootfs overlay (files/ + files-full/: tuning, FTTR master on by default)"
+  echo "[*] Staging custom rootfs overlay (files/ + files-full/: tuning, Argon-only theme, FTTR master)"
   zwrt_stage_overlay files files-full
+  rm -rf "$BUILD_DIR/files/www/luci-static/resources/winbox"
 
-  echo "[*] Adding extension feed for luci-app-filetransfer & luci-app-argon-config (no iStore feed)"
+  echo "[*] Switching board & luci-light default theme to Argon and dropping forced luci-proto-wireguard"
+  python3 - <<'PYTHEME'
+from pathlib import Path
+
+pon_mk = Path("target/linux/zte/image/pon-onus.mk")
+s = pon_mk.read_text(encoding="utf-8")
+s2 = s.replace("luci-theme-bootstrap luci-theme-design", "luci-theme-argon")
+if s2 != s:
+    pon_mk.write_text(s2, encoding="utf-8")
+    print("  [+] Updated", pon_mk)
+
+cfg_in = Path("target/linux/zte/image/Config.in")
+c = cfg_in.read_text(encoding="utf-8")
+c2 = "\n".join(line for line in c.splitlines() if "select PACKAGE_luci-proto-wireguard" not in line) + "\n"
+if c2 != c:
+    cfg_in.write_text(c2, encoding="utf-8")
+    print("  [+] Removed forced luci-proto-wireguard select from", cfg_in)
+
+zte_mk = Path("package/kernel/linux/modules/zte.mk")
+z = zte_mk.read_text(encoding="utf-8")
+old_mp = "MODPARAMS.npu:=vlan_offload=$(if $(CONFIG_ZTE_NPU_VLAN_OFFLOAD),1,0)"
+new_mp = "MODPARAMS.npu:=vlan_offload=$(if $(CONFIG_ZTE_NPU_VLAN_OFFLOAD),1,0) usb_wan_egress=direct"
+if new_mp not in z:
+    if old_mp not in z:
+        raise SystemExit(f"Could not find MODPARAMS.npu in {zte_mk}")
+    zte_mk.write_text(z.replace(old_mp, new_mp, 1), encoding="utf-8")
+    print("  [+] Enabled usb_wan_egress=direct default in", zte_mk)
+PYTHEME
+  rm -f tmp/.targetinfo tmp/.config-target.in bin/targets/zte/zx279133/packages/kmod-zte-npu-[0-9]*.apk
+  rm -rf build_dir/target-*/linux-zte_zx279133/packages/ipkg-*/kmod-zte-npu build_dir/target-*/linux-zte_zx279133/packages/apk-*/kmod-zte-npu build_dir/target-*/linux-zte_zx279133/packages/.pkgdir/kmod-zte-npu build_dir/target-*/linux-zte_zx279133/packages/.pkgdir/kmod-zte-npu.installed
+
+  echo "[*] Adding extension feed & updating feeds (no iStore feed)"
   zwrt_add_third_feed
-  echo "[*] Updating & installing feeds"
   ./scripts/feeds update -a
 
-  echo "[*] Upgrading luci-app-openvpn-server to 3.0.1-r4 (LuCI 25.12 JS, APK-compatible, non-blocking PKI)"
-  local ovpn_luci_cache="/tmp/lede_luci_ovpn"
-  if [ ! -d "$ovpn_luci_cache/.git" ]; then
-    rm -rf "$ovpn_luci_cache"
-    git clone --depth 1 --no-checkout --filter=blob:none --sparse -b openwrt-25.12 https://github.com/coolsnowwolf/luci.git "$ovpn_luci_cache"
-    git -C "$ovpn_luci_cache" sparse-checkout set applications/luci-app-openvpn-server
-    git -C "$ovpn_luci_cache" checkout -q
-  fi
-  rm -rf feeds/luci/applications/luci-app-openvpn-server
-  cp -a "$ovpn_luci_cache/applications/luci-app-openvpn-server" feeds/luci/applications/luci-app-openvpn-server
-  chmod -R a+rX,go-w feeds/luci/applications/luci-app-openvpn-server
-  rm -f bin/packages/*/luci/luci-app-openvpn-server*.apk bin/packages/*/luci/luci-i18n-openvpn-server*.apk
-  rm -rf build_dir/target-*/luci-app-openvpn-server*
+  python3 - <<'PYLUCI'
+from pathlib import Path
+
+light_mk = Path("feeds/luci/collections/luci-light/Makefile")
+s = light_mk.read_text(encoding="utf-8")
+s2 = s.replace("+luci-theme-bootstrap", "+luci-theme-argon")
+if s2 != s:
+    light_mk.write_text(s2, encoding="utf-8")
+    print("  [+] Updated", light_mk)
+PYLUCI
+  rm -f bin/packages/*/luci/luci-light*.apk bin/packages/*/luci/luci_*.apk
+  rm -rf build_dir/target-*/luci-light*
 
   ./scripts/feeds update -i luci
   ./scripts/feeds install -a
 
-  echo "[*] Configuring zte_g7615av5 Full (no iStore, 1 MiB SquashFS block size)"
+  echo "[*] Configuring zte_g7615av5 Full (Argon-only, trimmed apps, USB-Net, 1 MiB SquashFS)"
   cat > .config <<'EOF'
 CONFIG_TARGET_zte=y
 CONFIG_TARGET_zte_zx279133=y
@@ -89,40 +82,34 @@ CONFIG_TARGET_SQUASHFS_BLOCK_SIZE=1024
 CONFIG_DEVEL=y
 CONFIG_CCACHE=y
 
-# Theme & storage/NAS/sharing LuCI apps (no iStore; WinBox bundled as non-default theme)
+# Theme & storage/NAS/sharing LuCI apps (Argon-only; Design/Bootstrap/WinBox/FileTransfer/VSFTPD removed)
 CONFIG_PACKAGE_luci-theme-argon=y
 CONFIG_PACKAGE_luci-app-argon-config=y
 CONFIG_PACKAGE_luci-i18n-argon-config-zh-cn=y
-CONFIG_PACKAGE_luci-theme-winbox=y
-CONFIG_PACKAGE_luci-theme-winbox-legacy=y
-CONFIG_PACKAGE_luci-theme-winbox-addon-zwrt=y
-CONFIG_PACKAGE_luci-theme-winbox-addon-lede=y
+# CONFIG_PACKAGE_luci-theme-bootstrap is not set
+# CONFIG_PACKAGE_luci-theme-design is not set
 CONFIG_PACKAGE_luci-app-diskman=y
 CONFIG_PACKAGE_luci-i18n-diskman-zh-cn=y
-CONFIG_PACKAGE_luci-app-filetransfer=y
-CONFIG_PACKAGE_luci-i18n-filetransfer-zh-cn=y
 CONFIG_PACKAGE_luci-app-samba4=y
 CONFIG_PACKAGE_luci-i18n-samba4-zh-cn=y
 CONFIG_PACKAGE_luci-app-cifs-mount=y
 CONFIG_PACKAGE_luci-i18n-cifs-mount-zh-cn=y
-CONFIG_PACKAGE_luci-app-vsftpd=y
-CONFIG_PACKAGE_luci-i18n-vsftpd-zh-cn=y
-CONFIG_PACKAGE_vsftpd=y
 CONFIG_PACKAGE_luci-compat=y
 CONFIG_PACKAGE_luci-lib-ipkg=y
 CONFIG_PACKAGE_luci-ssl-openssl=y
 
-# ZWRT built-in, router, VPN & utility LuCI apps
-CONFIG_PACKAGE_luci-app-zte-iptv=y
-CONFIG_PACKAGE_luci-i18n-zte-iptv-zh-cn=y
+# ZWRT built-in & router LuCI apps (OpenVPN Server, DDNS, Vlmcsd, fwupdate, FlowProxy, Lumen, IPTV, WireGuard LuCI removed)
+# CONFIG_PACKAGE_luci-app-zte-iptv is not set
+# CONFIG_PACKAGE_luci-i18n-zte-iptv-zh-cn is not set
+# CONFIG_PACKAGE_zte-iptv-msd is not set
+# CONFIG_PACKAGE_zte-iptv-omcproxy is not set
 CONFIG_PACKAGE_luci-app-prism=y
-CONFIG_PACKAGE_luci-app-flowproxy=y
-CONFIG_PACKAGE_luci-app-fwupdate=y
+# CONFIG_PACKAGE_luci-app-flowproxy is not set
+# CONFIG_PACKAGE_luci-i18n-flowproxy-zh-cn is not set
+# CONFIG_PACKAGE_luci-app-fwupdate is not set
+# CONFIG_PACKAGE_fwupdate is not set
 CONFIG_PACKAGE_luci-app-ttyd=y
 CONFIG_PACKAGE_luci-i18n-ttyd-zh-cn=y
-CONFIG_PACKAGE_luci-app-ddns=y
-CONFIG_PACKAGE_luci-i18n-ddns-zh-cn=y
-CONFIG_PACKAGE_ddns-scripts-services=y
 CONFIG_PACKAGE_luci-app-upnp=y
 CONFIG_PACKAGE_luci-i18n-upnp-zh-cn=y
 CONFIG_PACKAGE_luci-app-wol=y
@@ -130,22 +117,14 @@ CONFIG_PACKAGE_luci-i18n-wol-zh-cn=y
 CONFIG_PACKAGE_luci-app-usteer=y
 CONFIG_PACKAGE_luci-i18n-usteer-zh-cn=y
 CONFIG_PACKAGE_luci-app-zte-audit=y
-CONFIG_PACKAGE_luci-app-lumen=y
+# CONFIG_PACKAGE_luci-app-lumen is not set
+# CONFIG_PACKAGE_luci-proto-wireguard is not set
 # Disabled on ZX279133: manual CPU frequency overrides can trigger bootloops (see #8)
 # CONFIG_PACKAGE_cpufreq is not set
 # CONFIG_PACKAGE_luci-app-cpufreq is not set
 # CONFIG_PACKAGE_luci-i18n-cpufreq-zh-cn is not set
 CONFIG_PACKAGE_luci-app-ramfree=y
 CONFIG_PACKAGE_luci-i18n-ramfree-zh-cn=y
-CONFIG_PACKAGE_luci-app-vlmcsd=y
-CONFIG_PACKAGE_luci-i18n-vlmcsd-zh-cn=y
-CONFIG_PACKAGE_vlmcsd=y
-# OpenVPN Server (NOTE: do NOT select kmod-tun or ovpn-backports DCO; ZWRT kmod-npu-tun PROVIDES kmod-tun with NPU XDP acceleration, and out-of-tree ovpn-backports breaks on Linux 7.3.9)
-CONFIG_PACKAGE_luci-app-openvpn-server=y
-CONFIG_PACKAGE_luci-i18n-openvpn-server-zh-cn=y
-CONFIG_PACKAGE_openvpn-openssl=y
-# CONFIG_OPENVPN_openssl_ENABLE_DCO is not set
-CONFIG_PACKAGE_openvpn-easy-rsa=y
 CONFIG_PACKAGE_kmod-crypto-chacha20poly1305=y
 
 # Memory & diagnostics
@@ -169,6 +148,35 @@ CONFIG_PACKAGE_ntfs3-mount=y
 CONFIG_PACKAGE_automount=y
 CONFIG_PACKAGE_autosamba=y
 
+# USB networking (4G/5G dongles, phone USB tethering, USB Ethernet)
+CONFIG_PACKAGE_kmod-usb-net=y
+CONFIG_PACKAGE_kmod-usb-net-rndis=y
+CONFIG_PACKAGE_kmod-usb-net-cdc-ether=y
+CONFIG_PACKAGE_kmod-usb-net-cdc-ncm=y
+CONFIG_PACKAGE_kmod-usb-net-huawei-cdc-ncm=y
+CONFIG_PACKAGE_kmod-usb-net-cdc-mbim=y
+CONFIG_PACKAGE_kmod-usb-net-qmi-wwan=y
+CONFIG_PACKAGE_kmod-usb-net-cdc-eem=y
+CONFIG_PACKAGE_kmod-usb-net-cdc-subset=y
+CONFIG_PACKAGE_kmod-usb-net-rtl8152=y
+CONFIG_PACKAGE_kmod-usb-net-asix=y
+CONFIG_PACKAGE_kmod-usb-net-asix-ax88179=y
+CONFIG_PACKAGE_kmod-usb-net-aqc111=y
+CONFIG_PACKAGE_kmod-usb-net-ipheth=y
+CONFIG_PACKAGE_usbmuxd=y
+CONFIG_PACKAGE_usb-modeswitch=y
+CONFIG_PACKAGE_kmod-usb-serial=y
+CONFIG_PACKAGE_kmod-usb-serial-option=y
+CONFIG_PACKAGE_kmod-usb-serial-wwan=y
+CONFIG_PACKAGE_kmod-usb-acm=y
+CONFIG_PACKAGE_uqmi=y
+CONFIG_PACKAGE_luci-proto-qmi=y
+CONFIG_PACKAGE_umbim=y
+CONFIG_PACKAGE_luci-proto-mbim=y
+CONFIG_PACKAGE_comgt-ncm=y
+CONFIG_PACKAGE_luci-proto-ncm=y
+CONFIG_PACKAGE_usbutils=y
+
 # CLI utilities
 CONFIG_PACKAGE_bash=y
 CONFIG_PACKAGE_unzip=y
@@ -188,6 +196,12 @@ collect_full() {
   zwrt_collect . '*g7615av5*squashfs-sysupgrade.bin' zwrt-zte-zx279133-zte_g7615av5-squashfs-sysupgrade.bin
   zwrt_collect . '*g7615av5*.manifest'               zwrt-zte-zx279133-zte_g7615av5.manifest
   zwrt_finish_collect .
+  if command -v unsquashfs >/dev/null 2>&1 && [ -f "$REPO_DIR/scripts/verify_full_firmware.sh" ]; then
+    bash "$REPO_DIR/scripts/verify_full_firmware.sh" \
+      "$REPO_DIR/firmware/zwrt-zte-zx279133-zte_g7615av5-squashfs-sysupgrade.bin" \
+      "$REPO_DIR/firmware/zwrt-zte-zx279133-zte_g7615av5.manifest" \
+      "$REPO_DIR/firmware/sha256sums"
+  fi
 }
 
 zwrt_main build_g7615av5_full.log build_full collect_full
